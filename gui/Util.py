@@ -11,11 +11,11 @@ import sqlite3
 import threading
 from contextlib import closing
 from os.path import isfile
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Callable, List, Optional, Sequence, Tuple, TypeVar, Union
 
 from PyQt5 import QtCore
 from PyQt5.QtGui import QStandardItem, QIcon
-from PyQt5.QtWidgets import QScrollArea, QVBoxLayout, QHBoxLayout, QWidget
+from PyQt5.QtWidgets import QHBoxLayout, QProgressDialog, QScrollArea, QVBoxLayout, QWidget
 import numpy as np
 from skimage import io, img_as_ubyte
 from skimage.transform import resize, downscale_local_mean
@@ -68,6 +68,73 @@ def assert_main_thread(operation: str, strict: bool = None, logger=None) -> None
     (logger or LOGGER).critical(msg)
     if STRICT_THREAD_AFFINITY if strict is None else strict:
         raise RuntimeError(msg)
+
+
+Result = TypeVar("Result")
+
+
+class _BusyDialog(QProgressDialog):
+    """A progress window that stays until the work is done: it cannot be cancelled or closed"""
+
+    def __init__(self, parent: Optional[QWidget], text: str):
+        super().__init__(text, "", 0, 0, parent)
+        self.setCancelButton(None)
+        self.setWindowTitle("Please wait")
+        self.setWindowFlags(QtCore.Qt.Dialog | QtCore.Qt.CustomizeWindowHint
+                            | QtCore.Qt.WindowTitleHint)
+        self.setWindowModality(QtCore.Qt.ApplicationModal)
+        self.setMinimumDuration(0)
+
+    def reject(self) -> None:
+        """Escape would hide the window and give the program back in the middle of the work"""
+
+    def closeEvent(self, a0) -> None:
+        if a0 is not None:
+            a0.ignore()
+
+
+def run_behind_dialog(parent: Optional[QWidget], text: str, work: Callable[[], Result]) -> Result:
+    """
+    Run something long on a worker thread, with the window alive and blocked by a progress window
+
+    For work that has to be finished before the caller goes on, and that touches no widget. Moving
+    20 images out of a 749 MB database takes seven seconds, which on the GUI thread is a window
+    Windows calls "not responding". Work done within a third of a second shows nothing.
+
+    :param parent: The window to show the progress window over
+    :param text: What to tell the user
+    :param work: The work. It must open its own database connections -- sqlite ties one to its thread
+    :return: What the work returned
+    :raises BaseException: whatever the work raised
+    """
+    assert_main_thread("run_behind_dialog")
+    outcome: List[Result] = []
+    failure: List[BaseException] = []
+
+    def run() -> None:
+        try:
+            outcome.append(work())
+        except BaseException as exc:                                 # noqa: BLE001 -- raised below
+            failure.append(exc)
+
+    thread = threading.Thread(target=run, name="behind-dialog")
+    thread.start()
+    thread.join(0.3)
+    if thread.is_alive():
+        dialog = _BusyDialog(parent, text)
+        dialog.show()
+        loop = QtCore.QEventLoop()
+        timer = QtCore.QTimer()
+        timer.timeout.connect(lambda: None if thread.is_alive() else loop.quit())
+        timer.start(50)
+        loop.exec_()
+        timer.stop()
+        dialog.hide()
+        dialog.deleteLater()
+    thread.join()
+    if failure:
+        raise failure[0]
+    return outcome[0]
 
 
 #: Placeholder every `url()` in a stylesheet is written against. `load_stylesheet` replaces it with

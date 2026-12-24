@@ -25,6 +25,7 @@ from core.detector_modules.NucleusMapper import NucleusMapper
 from core.detector_modules.QualityTester import QualityTester
 from core.roi.ROI import ROI
 from core.roi.ROIHandler import ROIHandler
+from core.settings_types import AnalysisSettings, ExperimentDetails, RunSettings
 
 LOGGER = get_logger(__name__)
 
@@ -84,7 +85,7 @@ class AnalysisResult(ImageData, total=False):
     #: a stubbed result, or one produced before 2026-09-15, carries no verdict
     plausibility: Dict[str, Union[int, float, bool]]
     add_to_experiment: bool
-    experiment_details: Dict[str, str]
+    experiment_details: ExperimentDetails
     #: The channel pairs co-localization was computed for, by NAME. Empty when there were fewer
     #: than two foci channels, or when the user chose no pair -- see ``resolve_colocalization_pairs``
     colocalization_pairs: List[Tuple[str, str]]
@@ -94,7 +95,7 @@ class AnalysisResult(ImageData, total=False):
     #: One row per focus per pair: (focus hash, channel_a, channel_b, partner hash or None)
     colocalization: List[ColocalizationRow]
     #: The settings this analysis actually ran with, after any per-image override
-    used_settings: Dict[str, Any]
+    used_settings: AnalysisSettings
     #: Wall-clock seconds. A FIELD as well as log text, because the batch loop's remaining-time
     #: estimate needs it and scraping it back out of the log would be parsing our own prose
     duration: float
@@ -152,7 +153,7 @@ class Detector:
         self.qualitytester = QualityTester()
 
     def analyse_image(self, path: str,
-                      settings: Dict[str, Union[List, bool]], save_log: bool = True,
+                      settings: RunSettings, save_log: bool = True,
                       progress: ProgressReporter = NO_PROGRESS) -> AnalysisResult:
         """
         Method to extract rois from the image given by path
@@ -224,7 +225,7 @@ class Detector:
         # is an open finding; this line does not add to it.
         per_image = analysis_settings.get("per_image_scale") or {}
         if imgdat["id"] in per_image:
-            analysis_settings = dict(analysis_settings)
+            analysis_settings = analysis_settings.copy()
             analysis_settings["dots_per_micron"] = per_image[imgdat["id"]]
         # Check if only a grayscale image was provided. This is the channel COUNT, from the
         # metadata, and it stays the count for the whole life of the dict now
@@ -461,7 +462,7 @@ class Detector:
         return imgdat
 
     @staticmethod
-    def resolve_colocalization_pairs(settings: Dict) -> List[Tuple[str, str]]:
+    def resolve_colocalization_pairs(settings: RunSettings) -> List[Tuple[str, str]]:
         """
         Method to turn the configured channel pairs into the channel names co-localization compares
 
@@ -501,7 +502,7 @@ class Detector:
         return pairs
 
     def nucleus_extraction(self, main_channel: np.ndarray, main_name: str,
-                           analysis_settings,
+                           analysis_settings: AnalysisSettings,
                            progress: ProgressReporter = NO_PROGRESS) -> Tuple[np.ndarray, List[ROI]]:
         """
         Method to extract the nuclei from the main channel
@@ -539,7 +540,7 @@ class Detector:
         return nucmap, nuclei
 
     def report_nucleus_plausibility(self, nuclei: List[ROI], shape: Tuple[int, int],
-                                    analysis_settings: Dict) -> Dict[str, Union[int, float, bool]]:
+                                    analysis_settings: AnalysisSettings) -> Dict[str, Union[int, float, bool]]:
         """
         Method to describe what the nucleus detection returned, before anything filters it
 
@@ -621,7 +622,7 @@ class Detector:
         return report
 
     def ip_roi_extraction(self, nuclei: List[ROI],
-                          foc_channels: List[np.ndarray], analysis_settings,
+                          foc_channels: List[np.ndarray], analysis_settings: AnalysisSettings,
                           progress: ProgressReporter = NO_PROGRESS) -> List[ROI]:
         """
         Method to detect nuclei and foci via image processing
@@ -657,7 +658,7 @@ class Detector:
             return []
 
     def ml_roi_extraction(self, nuclei: List[ROI], foc_channels,
-                          analysis_settings,
+                          analysis_settings: AnalysisSettings,
                           progress: ProgressReporter = NO_PROGRESS) -> List[ROI]:
         """
         Method to detect nuclei and foci via machine learning
@@ -733,7 +734,7 @@ class Detector:
 
 
     def perform_quality_check(self, channels: List[np.ndarray],
-                              names: List[str], analysis_settings: Dict, roi: List[ROI]):
+                              names: List[str], analysis_settings: AnalysisSettings, roi: List[ROI]):
         """
         Method to perform a quality check on the given roi
 

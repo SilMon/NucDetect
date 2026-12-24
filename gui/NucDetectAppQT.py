@@ -46,11 +46,12 @@ from core.logging_config import configure_logging, get_logger, init_worker_loggi
 from core.progress import ProgressReporter, stage_bounds, ELLIPSE, DATABASE, TABLE
 from core.roi.ROI import ROI
 from core.roi.ROIHandler import ROIHandler
+from core.settings_types import RunSettings
 import sqlite3
 
 from core.database import selection as db_selection
-from core.database import experiments
-from core.database.connections import Connector, Requester, Inserter
+from core.database import experiments, migration, schema_version
+from core.database.connections import Connector, Requester, Inserter, StoredROI
 from gui.definitions.icons import Icon, Color
 from core.detector_modules.ImageLoader import ImageLoader
 from gui.dialogs.data import Editor, ExperimentDialog, StatisticsDialog, DataExportDialog
@@ -237,6 +238,8 @@ class NucDetect(QMainWindow):
         QMainWindow.__init__(self)
         # Create working directories
         self.create_required_dirs()
+        # Before the first connection, which refuses a database from before schema version 6
+        self.offer_conversion()
         # Connect to the active database, create its tables and standard settings if needed.
         # Shared with switch_database on purpose: a switch that built its connectors differently
         # from start-up would work against the default database and fail against a new one
@@ -392,6 +395,58 @@ class NucDetect(QMainWindow):
         self._closing = True
         self.on_close()
         event.accept()
+
+    def offer_conversion(self) -> None:
+        """
+        Method to ask, at start-up, whether databases of an older version are to be converted
+
+        Asked for the databases the program uses on its own: the active one, the standard one, which
+        every analysis is written to, and the experiment databases beside it. Any other file is
+        converted from the Settings dialog.
+
+        :return: None. A declined or failed conversion leaves the files as they are. Without its
+            active database the program cannot start, and opening it says so; an experiment
+            database is left out until it is converted -- see experiments.experiment_databases
+        """
+        outdated = migration.needs_conversion(
+            [db_selection.get_active(), experiments.standard()]
+            + experiments.experiment_databases(outdated=True))
+        if not outdated or not self.confirm_conversion(outdated):
+            return
+        failures = []
+        for found in outdated:
+            name = os.path.basename(found.path)
+            try:
+                done = Util.run_behind_dialog(None, f"Converting {name}...",
+                                              lambda path=found.path: migration.convert(path))
+                LOGGER.info("Converted %s from schema version %d to %d, copy kept as %s",
+                            done.path, done.before, done.after, done.backup)
+            except (schema_version.Unconvertible, sqlite3.Error, OSError) as exc:
+                LOGGER.exception("Could not convert %s", found.path)
+                failures.append(f"{name}: {exc}")
+        if failures:
+            QMessageBox.warning(self, "Databases not converted",
+                                "These databases are unchanged:\n\n" + "\n".join(failures))
+
+    def confirm_conversion(self, outdated: List[migration.Inspection]) -> bool:
+        """
+        Method to ask whether the given databases are to be converted
+
+        :param outdated: The databases
+        :return: True to convert them
+        """
+        names = "\n".join(f"  - {os.path.basename(x.path)} (version {x.version})" for x in outdated)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowIcon(Icon.get_icon("LOGO"))
+        box.setWindowTitle("Convert databases?")
+        box.setText(f"These databases were written by an older version of NucDetect and have to be "
+                    f"converted before they can be used:\n\n{names}")
+        box.setInformativeText("A copy of each is kept beside it, so it can still be opened with "
+                               "the older version. Large databases can take several minutes.")
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.Yes)
+        return box.exec() == QMessageBox.Yes
 
     def switch_database(self, path: str) -> str:
         """
@@ -1319,7 +1374,7 @@ class NucDetect(QMainWindow):
                      nominated[0][1], nominated[0][2], self.cur_img["file_name"])
         return settings
 
-    def show_analysis_settings_dialog(self, show_redo_option: bool = False) -> Union[Dict, None]:
+    def show_analysis_settings_dialog(self, show_redo_option: bool = False) -> Optional[RunSettings]:
         """
         Method to show the analysis settings dialog
 
@@ -1430,7 +1485,7 @@ class NucDetect(QMainWindow):
     def analyze_image(self, path: str, message: str,
                       percent: Union[int, float],
                       maxi: Union[int, float],
-                      analysis_settings: Dict[str, Union[int, float, str]]) -> None:
+                      analysis_settings: RunSettings) -> None:
         """
         Method to analyse the image given by path
 
@@ -1540,7 +1595,7 @@ class NucDetect(QMainWindow):
         thread = Thread(target=self._run_guarded, args=(self._analyze_all, settings, 10, paths))
         thread.start()
 
-    def batch_candidates(self, settings: Dict) -> List[str]:
+    def batch_candidates(self, settings: RunSettings) -> List[str]:
         """
         Method to decide which loaded images a batch run analyses
 
@@ -1558,7 +1613,7 @@ class NucDetect(QMainWindow):
         return paths
 
     def plan_experiment_updates(self, md5s: List[str],
-                                settings: Dict) -> Tuple[Dict[str, List[str]], Optional[str]]:
+                                settings: RunSettings) -> Tuple[Dict[str, List[str]], Optional[str]]:
         """
         Method to work out which experiment databases a run will update, and what to tell the user
 
@@ -1623,7 +1678,7 @@ class NucDetect(QMainWindow):
         box.setDefaultButton(QMessageBox.No)
         return box.exec() == QMessageBox.Yes
 
-    def _analyze_all(self, settings: Dict[str, Union[int, float, str, Iterable]], batch_size: int = 10,
+    def _analyze_all(self, settings: RunSettings, batch_size: int = 10,
                      paths: Optional[List[str]] = None) -> None:
         """
         Method to perform concurrent batch analysis of registered images
@@ -1845,7 +1900,8 @@ class NucDetect(QMainWindow):
         return targets
 
     @staticmethod
-    def _write_result(target: str, data: Dict, prepared: Tuple[List, List, List],
+    def _write_result(target: str, data: Dict,
+                      prepared: Tuple[List[Dict], List[Dict], List[Tuple]],
                       membership: Optional[Dict[str, str]]) -> None:
         """
         Method to write one analysis result into one database, in one transaction
@@ -1917,14 +1973,14 @@ class NucDetect(QMainWindow):
             ins.set_image_scale(key, data["x_scale"], data["y_scale"])
             ins.set_image_scale_unit(key, data["scale_unit"])
             # Save data for detected ROI
-            roidat, pdat, elldat = prepared
+            nuclei, foci, pdat = prepared
             # Check if there is any data to save
-            if roidat:
+            if nuclei or foci:
                 # Save data to database. This ALSO sets `analysed` as a side effect, which is what
                 # the editor's own save path relies on; the explicit call below is what covers the
                 # case where this branch is skipped
-                ins.save_roi_data_for_image(key, roidat, pdat, elldat)
-            # Per channel pair, and outside the `if roidat` on purpose: the pairs record what the
+                ins.save_roi_data_for_image(key, nuclei, foci, pdat)
+            # Per channel pair, and outside the `if` above on purpose: the pairs record what the
             # analysis was configured to compare even when it found nothing, which is what the
             # analysis dialog reads back for this image. .get, because a stubbed result or one
             # from before 2026-09-24 carries none
@@ -1948,41 +2004,52 @@ class NucDetect(QMainWindow):
             connector.close_connection()
 
     @staticmethod
-    def prepare_roihandler_for_database(handler: ROIHandler, channels: List[np.ndarray]) -> Tuple[List, List, List]:
+    def prepare_roihandler_for_database(handler: ROIHandler, channels: List[np.ndarray]
+                                        ) -> Tuple[List[Dict], List[Dict], List[Tuple]]:
         """
         Function to get the necessary data to save the given ROI to the database
 
         :param handler: The roi handler holding the ROI
         :param channels: List of the channels the roi are derived from
-        :return: General ROI data, ROI area data
+        :return: The nuclei and the foci, each as Inserter.save_roi_to_database takes them, and the
+            ROI area data
         """
-        roidat = []
+        nuclei = []
+        foci = []
         pdat = []
-        elldat = []
         # Collect data
         for roi in handler.rois:
             dim = roi.calculate_dimensions()
             ellp = roi.calculate_ellipse_parameters()
             # Get the channel of the roi
             stats = roi.calculate_statistics(channels[handler.idents.index(roi.ident)])
-            asso = hash(roi.associated) if roi.associated else None
-            # match and co_localized are written NULL since 2026-09-24: co-localization is stored
+            # match and co_localized are left out, and so stored as NULL: co-localization is stored
             # per channel pair in its own tables, and these two columns are read only for images
             # analysed before that -- see Requester.colocalization_cells
-            roidat.append((hash(roi), handler.ident, True, roi.ident,
-                           str(dim["center_x"]), str(dim["center_y"]),
-                           dim["width"], dim["height"], asso, roi.detection_method, None, None))
-            # TODO
+            row = {"hash": hash(roi), "image": handler.ident, "auto": True, "channel": roi.ident,
+                   "center_x": str(dim["center_x"]), "center_y": str(dim["center_y"]),
+                   "width": dim["width"], "height": dim["height"],
+                   "detection_method": roi.detection_method, "area": stats["area"],
+                   "intensity_average": stats["intensity average"],
+                   "intensity_median": stats["intensity median"],
+                   "intensity_maximum": stats["intensity maximum"],
+                   "intensity_minimum": stats["intensity minimum"],
+                   "intensity_std": stats["intensity std"],
+                   "ellipse_center_x": ellp["center_x"], "ellipse_center_y": ellp["center_y"],
+                   "ellipse_major": ellp["major_axis"], "ellipse_minor": ellp["minor_axis"],
+                   "ellipse_angle": ellp["angle"]}
+            if roi.main:
+                row.update(eccentricity=ellp["eccentricity"], roundness=ellp["roundness"],
+                           ellipse_area=ellp["area"], orientation_vector_x=ellp["orientation_y"],
+                           orientation_vector_y=ellp["orientation_x"],
+                           ellipticity=ellp["shape_match"])
+                nuclei.append(row)
+            else:
+                row["associated"] = hash(roi.associated) if roi.associated else None
+                foci.append(row)
             for p in roi.area:
                 pdat.append((hash(roi), p[0], p[1], p[2]))
-            elldat.append(
-                (hash(roi), handler.ident, stats["area"], stats["intensity average"], stats["intensity median"],
-                 stats["intensity maximum"], stats["intensity minimum"], stats["intensity std"],
-                 ellp["eccentricity"], ellp["roundness"], ellp["center_x"], ellp["center_y"],
-                 ellp["major_axis"], ellp["minor_axis"], ellp["angle"], ellp["area"],
-                 ellp['orientation_y'], ellp['orientation_x'], ellp["shape_match"])
-            )
-        return roidat, pdat, elldat
+        return nuclei, foci, pdat
 
     def load_rois_from_database(self, md5: str) -> ROIHandler:
         """
@@ -2019,7 +2086,7 @@ class NucDetect(QMainWindow):
                     self.hash_to_name.get(md5, md5))
         return rois
 
-    def process_roi_database_entries(self, entries: List[Tuple], ) -> List[ROI]:
+    def process_roi_database_entries(self, entries: List[StoredROI]) -> List[ROI]:
         """
         Method to process the stored ROI
         :param entries: The entries to convert
@@ -2037,12 +2104,12 @@ class NucDetect(QMainWindow):
         for entry in entries:
             self.prg_signal.emit(f"Loading ROI:  {ind}/{max_}",
                                  ind, max_, "")
-            temproi = ROI(channel=entry[3], main=entry[8] is None,
-                          auto=bool(entry[2]), associated=entry[8], method=entry[9])
-            # entry[1] is the roi table's image column -- the second half of its primary key. The
-            # row already carries it, so the image needs no threading through the signature
-            stats = self.requester.get_statistics_for_roi(entry[0], entry[1])
-            # None means the roi has no statistics row. It used to be an empty tuple, which sliced
+            # is_nucleus, which is the table the row came from -- not a missing association, which a
+            # focus outside every nucleus has as well
+            temproi = ROI(channel=entry.channel, main=entry.is_nucleus, auto=bool(entry.auto),
+                          associated=entry.associated, method=entry.detection_method)
+            stats = self.requester.get_statistics_for_roi(entry.hash, entry.image)
+            # None means the roi was stored without measurements. It used to be an empty tuple, which sliced
             # to another empty tuple and produced {} without anyone noticing; the ROI is still
             # usable -- its area comes from the points table below -- so the empty dict is kept as
             # the behaviour, just written down
@@ -2052,14 +2119,14 @@ class NucDetect(QMainWindow):
             else:
                 sec.append(temproi)
             rle = []
-            for p in self.requester.get_points_for_roi(entry[0]):
+            for p in self.requester.get_points_for_roi(entry.hash):
                 rle.append((p[1], p[2], p[3]))
             temproi.set_area(rle)
             # extract_statistics_for_roi indexes statistics[10:18] for a main roi, so a
-            # missing statistics row cannot produce ellipse parameters either
+            # roi without measurements cannot produce ellipse parameters either
             ellp = self.extract_statistics_for_roi(stats, temproi.main and stats is not None)
             temproi.ell_params = dict(zip(ellkeys, ellp))
-            temproi.id = entry[0]
+            temproi.id = entry.hash
             ind += 1
             roi.append(temproi)
         for m in main_:
@@ -3298,7 +3365,16 @@ def main() -> None:
         # Close the in-place progress line before anything else writes to the console
         print()
         LOGGER.info("All files checked for thumbnails, starting...")
-        main_win = NucDetect()
+        try:
+            main_win = NucDetect()
+        except schema_version.OutdatedDatabase as exc:
+            # Declined, or the conversion failed: there is no database to work with
+            LOGGER.error("NucDetect cannot start: %s", exc)
+            splash.close()
+            QMessageBox.warning(None, "NucDetect cannot start",
+                                f"The database has to be converted before NucDetect can use it. "
+                                f"Start the program again to convert it.\n\n{exc}")
+            sys.exit(1)
         _MAIN_WINDOW = main_win
         splash.finish(main_win)
         main_win.show()

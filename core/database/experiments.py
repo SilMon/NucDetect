@@ -30,8 +30,12 @@ import sqlite3
 from contextlib import closing
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set
 
+from core.database import migration
 from core.database.connections import Connector, Inserter, Requester
+from core.logging_config import get_logger
 from gui import Paths
+
+LOGGER = get_logger(__name__)
 
 
 class ExperimentLocation(NamedTuple):
@@ -76,14 +80,23 @@ def experiments_in(path: str) -> List[str]:
         return []
 
 
-def experiment_databases() -> List[str]:
+def experiment_databases(outdated: bool = False) -> List[str]:
     """
     List the databases in the data folder that hold at least one experiment, the standard one excluded
 
+    One written before schema version 6 is LEFT OUT and logged: nothing here can read its results
+    or write to it until it is converted, which the program offers at start-up.
+
+    :param outdated: True to list exactly those left out instead
     :return: Absolute paths, sorted by file name
     """
     found = [os.path.abspath(path) for path in Paths.list_databases()
              if os.path.abspath(path) != standard() and experiments_in(path)]
+    old = {x.path for x in migration.needs_conversion(found)}
+    if old and not outdated:
+        LOGGER.warning("Left out until converted to the current version: %s",
+                       ", ".join(sorted(os.path.basename(x) for x in old)))
+    found = [path for path in found if (path in old) == outdated]
     return sorted(found, key=lambda p: os.path.basename(p).lower())
 
 

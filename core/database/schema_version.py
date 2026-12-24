@@ -39,7 +39,7 @@ from typing import Callable, Dict, List, NamedTuple, Optional
 
 #: The schema this build writes. Bump it when a NEW version is added to HISTORY below, never on its
 #: own -- a version number with no entry describing it cannot be converted to or from.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 #: What `PRAGMA user_version` reads on every database written before 2026-09-22. It is not a
 #: version: it is SQLite's default, and it means "ask the schema instead".
@@ -55,6 +55,24 @@ class SchemaVersion(NamedTuple):
     recognise: Callable[[sqlite3.Connection], bool]
     #: Statements that bring the PREVIOUS version up to this one. Empty for the oldest known
     upgrade_from_previous: List[str]
+    #: Asked after those statements and before `cleanup`: raises Unconvertible if anything stored
+    #: would be lost. For a step that moves rows between tables, where a mistake is silent
+    verify: Optional[Callable[[sqlite3.Connection], None]] = None
+    #: Statements removing what the step replaced, run only once `verify` has passed
+    cleanup: List[str] = []
+
+    @property
+    def statements(self) -> List[str]:
+        """Everything this step executes, in order"""
+        return self.upgrade_from_previous + self.cleanup
+
+
+class Unconvertible(Exception):
+    """Raised when a database cannot be brought to SCHEMA_VERSION -- RW's *"if possible"*."""
+
+
+class OutdatedDatabase(Exception):
+    """Raised on opening a database whose results this build cannot read until it is converted."""
 
 
 def _roi_columns(connection: sqlite3.Connection) -> List[str]:
@@ -125,6 +143,91 @@ _IMAGES_V4 = (
     '"analysed" INTEGER NOT NULL, "settings" TEXT, "experiment" TEXT, "modified" INTEGER NOT NULL, '
     'PRIMARY KEY ("md5")) WITHOUT ROWID'
 )
+
+
+#: The version-6 tables. Column for column those of create_tables.sql -- the schema-version checks
+#: compare the two
+_NUCLEI_V6 = (
+    'CREATE TABLE "nuclei" ("hash" INTEGER, "image" TEXT, "auto" INTEGER, "channel" TEXT, '
+    '"center_x" INTEGER, "center_y" INTEGER, "width" INTEGER, "height" INTEGER, '
+    '"detection_method" TEXT, "match" INTEGER, "area" INTEGER, "intensity_average" INTEGER, '
+    '"intensity_median" INTEGER, "intensity_maximum" INTEGER, "intensity_minimum" INTEGER, '
+    '"intensity_std" INTEGER, "eccentricity" INTEGER, "roundness" INTEGER, "ellipse_center_x"'
+    ' INTEGER, "ellipse_center_y" INTEGER, "ellipse_major" INTEGER, "ellipse_minor" INTEGER, '
+    '"ellipse_angle" INTEGER, "ellipse_area" INTEGER, "orientation_vector_x" INTEGER, '
+    '"orientation_vector_y" INTEGER, "ellipticity" INTEGER, PRIMARY KEY ("hash", "image")) '
+    'WITHOUT ROWID'
+)
+_FOCI_V6 = (
+    'CREATE TABLE "foci" ("hash" INTEGER, "image" TEXT, "auto" INTEGER, "channel" TEXT, '
+    '"center_x" INTEGER, "center_y" INTEGER, "width" INTEGER, "height" INTEGER, "associated" '
+    'INTEGER, "detection_method" TEXT, "match" INTEGER, "co_localized" INTEGER, "area" '
+    'INTEGER, "intensity_average" INTEGER, "intensity_median" INTEGER, "intensity_maximum" '
+    'INTEGER, "intensity_minimum" INTEGER, "intensity_std" INTEGER, "ellipse_center_x" '
+    'INTEGER, "ellipse_center_y" INTEGER, "ellipse_major" INTEGER, "ellipse_minor" INTEGER, '
+    '"ellipse_angle" INTEGER, PRIMARY KEY ("hash", "image")) WITHOUT ROWID'
+)
+
+_COMMON_V6 = ["hash", "image", "auto", "channel", "center_x", "center_y", "width", "height"]
+_INTENSITY_V6 = ["area", "intensity_average", "intensity_median", "intensity_maximum",
+                 "intensity_minimum", "intensity_std"]
+_ELLIPSE_V6 = ["ellipse_center_x", "ellipse_center_y", "ellipse_major", "ellipse_minor",
+               "ellipse_angle"]
+#: Computed for nuclei only, and NULL for every focus in all five databases measured
+_NUCLEUS_ONLY_V6 = ["eccentricity", "roundness", "ellipse_area", "orientation_vector_x",
+                    "orientation_vector_y", "ellipticity"]
+
+#: What a version-5 roi row is. The CHANNEL decides, not `associated` alone, which is the ambiguity
+#: version 6 removes: a row with no association is a nucleus only when it lies in its image's main
+#: channel. An image that names no main channel leaves `associated` as the only evidence there is.
+#: CAST because roi.image is declared INTEGER -- without it SQLite compares numerically and cannot
+#: use the key of channels, which matters at 1.6 million rows
+_IS_NUCLEUS = (
+    "(r.associated IS NULL AND ("
+    "EXISTS (SELECT 1 FROM channels c WHERE c.md5 = CAST(r.image AS TEXT) AND c.main = 1 "
+    "AND c.name = r.channel) "
+    "OR NOT EXISTS (SELECT 1 FROM channels c WHERE c.md5 = CAST(r.image AS TEXT) AND c.main = 1)))"
+)
+
+
+def _move_v6(table: str, roi: List[str], statistics: List[str], condition: str) -> str:
+    """The statement filling one version-6 table from roi and statistics"""
+    target = ", ".join(f'"{name}"' for name in roi + statistics)
+    source = ", ".join([f'r."{name}"' for name in roi] + [f's."{name}"' for name in statistics])
+    return (f'INSERT INTO "{table}" ({target}) SELECT {source} FROM "roi" r '
+            f'LEFT JOIN "statistics" s ON s.hash = r.hash AND s.image = r.image '
+            f'WHERE {condition}')
+
+
+def _verify_v6(connection: sqlite3.Connection) -> None:
+    """
+    Refuse the split when anything roi and statistics hold did not arrive in nuclei and foci
+
+    :param connection: The connection, inside the conversion's transaction
+    :return: None
+    :raises Unconvertible: naming what would be lost
+    """
+    def count(query: str) -> int:
+        return connection.execute(query).fetchone()[0]
+
+    stored = count('SELECT COUNT(*) FROM "roi"')
+    nuclei, foci = count('SELECT COUNT(*) FROM "nuclei"'), count('SELECT COUNT(*) FROM "foci"')
+    if nuclei + foci != stored:
+        raise Unconvertible(f"{stored} roi would become {nuclei} nuclei and {foci} foci")
+    measured = count('SELECT COUNT(*) FROM "statistics"')
+    joined = count('SELECT COUNT(*) FROM "roi" r JOIN "statistics" s '
+                   'ON s.hash = r.hash AND s.image = r.image')
+    if measured != joined:
+        raise Unconvertible(f"{measured - joined} rows of measurements belong to no stored roi")
+    lost = " OR ".join(f's."{name}" IS NOT NULL' for name in _NUCLEUS_ONLY_V6)
+    dropped = count(f'SELECT COUNT(*) FROM "foci" f JOIN "statistics" s '
+                    f'ON s.hash = f.hash AND s.image = CAST(f.image AS TEXT) WHERE {lost}')
+    if dropped:
+        raise Unconvertible(f"{dropped} foci carry shape measurements only nuclei are stored with")
+    partnered = count('SELECT COUNT(*) FROM "nuclei" n JOIN "roi" r ON r.hash = n.hash '
+                      'AND r.image = CAST(n.image AS TEXT) WHERE COALESCE(r.co_localized, 0) <> 0')
+    if partnered:
+        raise Unconvertible(f"{partnered} nuclei carry a co-localization partner")
 
 
 HISTORY: Dict[int, SchemaVersion] = {
@@ -204,8 +307,8 @@ HISTORY: Dict[int, SchemaVersion] = {
         # image, one per membership -- so the rebuild is quick on any database. roi.image and
         # statistics.image carry the same declaration and are left for the redesign of those
         # tables (RW, 2026-09-24): they reach millions of rows, and that redesign rebuilds them
-        # anyway. A value converted before this version is NOT recovered: a float cannot be turned
-        # back into the md5 it came from. None exists in any database measured on 2026-09-24
+        # anyway -- that became version 6. A value converted before this version is NOT recovered: a
+        # float cannot be turned back into the md5 it came from. None exists in any database measured on 2026-09-24
         upgrade_from_previous=(
             _rebuild("channels",
                      'CREATE TABLE "channels_new" ("md5" TEXT, "index_" INTEGER, "name" TEXT, '
@@ -216,11 +319,34 @@ HISTORY: Dict[int, SchemaVersion] = {
                        'PRIMARY KEY ("image", "experiment")) WITHOUT ROWID')
         ),
     ),
+    6: SchemaVersion(
+        number=6,
+        description="nuclei and foci stored in separate tables",
+        recognise=lambda con: (_has_table(con, "nuclei") and _has_table(con, "foci")
+                               and not _has_roi_table(con)),
+        # RW, 2026-12-24: "implement two separate tables for nuclei and foci". The first step that
+        # moves rows between tables, so it is the first with a `verify`: the old tables are dropped
+        # only after every row is accounted for. `points` and the co-localization tables refer to
+        # roi by hash, which does not change, and are not touched
+        upgrade_from_previous=[
+            _NUCLEI_V6,
+            _FOCI_V6,
+            _move_v6("nuclei", _COMMON_V6 + ["detection_method", "match"],
+                     _INTENSITY_V6 + _ELLIPSE_V6 + _NUCLEUS_ONLY_V6, _IS_NUCLEUS),
+            _move_v6("foci", _COMMON_V6 + ["associated", "detection_method", "match",
+                                           "co_localized"],
+                     _INTENSITY_V6 + _ELLIPSE_V6, f"NOT {_IS_NUCLEUS}"),
+        ],
+        verify=_verify_v6,
+        cleanup=[
+            'DROP TABLE "statistics"',
+            'DROP TABLE "roi"',
+            'CREATE INDEX IF NOT EXISTS foci_associated_idx ON foci(associated)',
+            'CREATE INDEX IF NOT EXISTS foci_image_idx ON foci(image)',
+            'CREATE INDEX IF NOT EXISTS nuclei_image_idx ON nuclei(image)',
+        ],
+    ),
 }
-
-
-class Unconvertible(Exception):
-    """Raised when a database cannot be brought to SCHEMA_VERSION -- RW's *"if possible"*."""
 
 
 def detect(connection: sqlite3.Connection) -> Optional[int]:
@@ -244,6 +370,24 @@ def detect(connection: sqlite3.Connection) -> Optional[int]:
         if HISTORY[number].recognise(connection):
             return number
     return None
+
+
+def refuse_outdated(connection: sqlite3.Connection, path: str) -> None:
+    """
+    Raise when a database keeps its results in the tables used before version 6
+
+    Such a file must not simply be opened: this build reads nuclei and foci, `create_tables` would
+    add both EMPTY, and every analysed image in it would look as if nothing had been found.
+
+    :param connection: An open connection, which is only read from
+    :param path: The file, for the message
+    :return: None
+    :raises OutdatedDatabase: if the database has to be converted first
+    """
+    if _has_roi_table(connection):
+        raise OutdatedDatabase(
+            f"{path} was written by an older version of NucDetect (schema version "
+            f"{detect(connection)}) and has to be converted first: Settings, main tab, Convert")
 
 
 def pending(connection: sqlite3.Connection) -> List[SchemaVersion]:
@@ -281,7 +425,7 @@ def plan(connection: sqlite3.Connection) -> List[str]:
     :return: The statements that would run, in order. Empty when already current
     :raises Unconvertible: when the schema matches no known version, or is NEWER than this build
     """
-    return [step for version in pending(connection) for step in version.upgrade_from_previous]
+    return [step for version in pending(connection) for step in version.statements]
 
 
 def upgrade(connection: sqlite3.Connection) -> List[str]:
@@ -299,7 +443,8 @@ def upgrade(connection: sqlite3.Connection) -> List[str]:
     :return: The statements that were executed, in order. Empty when it was already current
     :raises Unconvertible: as ``plan``
     """
-    steps = plan(connection)
+    versions = pending(connection)
+    steps = [step for version in versions for step in version.statements]
     # AN EXPLICIT BEGIN, and it is what makes the promise above true. Until 2026-09-24 this relied
     # on `with connection:`, and Python's sqlite3 module opens its implicit transaction only before
     # INSERT/UPDATE/DELETE -- so a CREATE TABLE or ALTER TABLE at the head of the steps ran in
@@ -313,8 +458,13 @@ def upgrade(connection: sqlite3.Connection) -> List[str]:
                                        "commit or roll back first")
     connection.execute("BEGIN IMMEDIATE")
     try:
-        for statement in steps:
-            connection.execute(statement)
+        for version in versions:
+            for statement in version.upgrade_from_previous:
+                connection.execute(statement)
+            if version.verify is not None:
+                version.verify(connection)
+            for statement in version.cleanup:
+                connection.execute(statement)
         # PRAGMA user_version cannot be parameterised, hence the f-string. SCHEMA_VERSION is a
         # module constant and never user input, which is the only reason that is acceptable here.
         # It is part of the transaction: the stamp lives in the file header, which SQLite journals

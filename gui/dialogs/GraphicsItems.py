@@ -1084,7 +1084,7 @@ class EditorView(pg.GraphicsView):
                         hashes = self.requester.get_hashes_of_associated_foci(item.roi_id,
                                                                               self.roi.ident)
                         unassociated.extend(hashes)
-                        self.inserter.reset_nucleus_focus_association(item.roi_id)
+                        self.inserter.reset_nucleus_focus_association(item.roi_id, self.roi.ident)
                     else:
                         unassociated.append(item.roi_id)
                 # Get coordinates corresponding to the item
@@ -1145,7 +1145,7 @@ class EditorView(pg.GraphicsView):
         # Create list for items which will be unassociated due to data changes
         unassociated = self.get_unassociated_foci()
         # Change the rows of fetched foci
-        self.inserter.reset_nuclei_foci_associations(self.delete)
+        self.inserter.reset_nuclei_foci_associations(self.delete, self.roi.ident)
         # Check for changed items
         self.process_changed_items(unassociated, maps)
         # The centers come from the ROI themselves rather than from the maps, so both association
@@ -1193,7 +1193,7 @@ class EditorView(pg.GraphicsView):
         self.delete_roi(unassociated)
         # Create new associations
         for focus, nucleus in associations.items():
-            self.inserter.associate_focus_with_nucleus(int(nucleus), int(focus))
+            self.inserter.associate_focus_with_nucleus(int(nucleus), int(focus), self.roi.ident)
         self.recompute_colocalization()
         # Change image entry to indicate that the image was manually modified
         self.inserter.mark_image_as_modified(self.roi.ident)
@@ -1271,7 +1271,7 @@ class EditorView(pg.GraphicsView):
         # Calculate statistics
         # item.width/height, NOT item.edit_rect.width/height. The editing rectangle's attributes
         # were assigned once at construction and never refreshed (set_geometry does that now), so
-        # roi.width/roi.height held the size the item was CREATED at while the statistics row below
+        # roi.width/roi.height held the size the item was CREATED at while the ellipse columns below
         # stored the edited size from item.width/2 -- the two tables disagreed for every item that
         # was ever resized. Both now read the same source
         # THE STORED CENTRE IS HALF A PIXEL ABOVE AND LEFT OF THE AREA'S CENTROID FOR AN
@@ -1289,22 +1289,30 @@ class EditorView(pg.GraphicsView):
         # gained without widening the columns. Do not "fix" this by removing the +0.5 in
         # process_changed_items: that is what makes an even requested size draw an even span, which
         # UI row 4 verifies
-        roidat = (hash(roi), image_id, False, roi.ident,
-                  item.center[0], item.center[1], item.width,
-                  item.height, None, "manual", None, None)
         stats = roi.calculate_statistics(image[..., item.channel_index])
-        # TODO replace for FOCI
-        ellp = roi.calculate_ellipse_parameters()
-        stat_data = (hash(roi), image_id, stats["area"], stats["intensity average"],
-                     stats["intensity median"], stats["intensity maximum"], stats["intensity minimum"],
-                     stats["intensity std"], ellp["eccentricity"], ellp["roundness"],
-                     item.center[0], item.center[1], item.width / 2, item.height / 2,
-                     item.angle, ellp["area"], ellp["orientation_x"], ellp["orientation_y"],
-                     ellp["shape_match"])
+        row = {"hash": hash(roi), "image": image_id, "auto": False, "channel": roi.ident,
+               "center_x": item.center[0], "center_y": item.center[1],
+               "width": item.width, "height": item.height, "detection_method": "manual",
+               "area": stats["area"], "intensity_average": stats["intensity average"],
+               "intensity_median": stats["intensity median"],
+               "intensity_maximum": stats["intensity maximum"],
+               "intensity_minimum": stats["intensity minimum"],
+               "intensity_std": stats["intensity std"],
+               "ellipse_center_x": item.center[0], "ellipse_center_y": item.center[1],
+               "ellipse_major": item.width / 2, "ellipse_minor": item.height / 2,
+               "ellipse_angle": item.angle}
+        if roi.main:
+            ellp = roi.calculate_ellipse_parameters()
+            row.update(eccentricity=ellp["eccentricity"], roundness=ellp["roundness"],
+                       ellipse_area=ellp["area"], orientation_vector_x=ellp["orientation_x"],
+                       orientation_vector_y=ellp["orientation_y"],
+                       ellipticity=ellp["shape_match"])
         # Prepare data for SQL statement
         rle = [(hash(roi), x[0], x[1], x[2]) for x in rle]
         # Write item to database
-        self.inserter.save_roi_data_for_image(image_id, roidat, rle, stat_data)
+        # A focus is written without its nucleus: apply_all_changes associates it afterwards
+        self.inserter.save_roi_data_for_image(image_id, [row] if roi.main else [],
+                                              [] if roi.main else [row], rle)
 
     def delete_item_from_database(self, roihash: int) -> None:
         """
@@ -1739,7 +1747,7 @@ class EditingRectangle(QGraphicsRectItem):
         The four positional attributes are refreshed here rather than only in the constructor. They
         used to be written once and never again while setRect moved the drawn rectangle underneath
         them, so they reported the size this item was CREATED at for the rest of its life --
-        EditorView.write_item_to_database read them into the roi table's width/height columns
+        EditorView.write_item_to_database read them into the stored width/height columns
 
         :param rect: The new, unrotated bounding box
         :param angle: The angle to apply about the box's center

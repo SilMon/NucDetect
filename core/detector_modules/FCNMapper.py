@@ -1,6 +1,6 @@
 import os
 import threading
-from typing import Callable, Iterable, Dict, List, Tuple
+from typing import Callable, Iterable, Dict, List, Optional, Tuple
 import numpy as np
 import tensorflow as tf
 from scipy.signal.windows import hann
@@ -26,6 +26,7 @@ _MODEL_CACHE = None
 _MODEL_CACHE_LOCK = threading.Lock()
 from core.detector_modules.AreaMapper import AreaMapper
 from core.detector_modules.ImageLoader import dtype_max
+from core.settings_types import AnalysisSettings
 
 
 class _BatchProgress(tf.keras.callbacks.Callback):
@@ -108,7 +109,7 @@ class FCNMapper(AreaMapper):
     # before this check nothing said so.
     TRAINED_TILE_COVERAGE_UM = (25.4, 39.9)
 
-    def __init__(self, channels: Iterable[np.ndarray] = None, settings: Dict = None):
+    def __init__(self, channels: Optional[Iterable[np.ndarray]] = None, settings: Optional[AnalysisSettings] = None):
         # There was a `self.script_dir = Path().resolve().parent / "fcn" / "model"` here. It was
         # never read, and it was wrong: it derived the model directory from the CURRENT WORKING
         # DIRECTORY, which the application mutates at import time, so it pointed somewhere else

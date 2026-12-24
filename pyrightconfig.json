@@ -1,0 +1,11 @@
+{
+    "include": ["core", "gui", "fcn", "tests", "tools"],
+    "exclude": ["**/__pycache__", "archive"],
+    "venvPath": ".",
+    "venv": ".venv",
+    "pythonVersion": "3.13",
+    "typeCheckingMode": "standard",
+    // The settings and result dictionaries are filled in steps, by the dialog, the database and the
+    // detector. No checker can follow that, and this rule would report every read of them
+    "reportTypedDictNotRequiredAccess": "none"
+}

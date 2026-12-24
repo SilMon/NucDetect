@@ -2,17 +2,16 @@ import os
 import sqlite3
 import time
 from enum import Enum
-from typing import Tuple, Dict, List, Optional, Set, Union, Iterable, Any
+from typing import Tuple, Dict, List, NamedTuple, Optional, Set, Union, Iterable, Any
 
 from core.detector_modules.ImageLoader import ANALYSIS_SCALE_UNIT, ImageLoader
 from core.logging_config import get_logger
-from core.database import schema_version, selection
+from core.database import areas, schema_version, selection
 from gui import Paths
-from core.roi.ROI import ROI
 
 LOGGER = get_logger(__name__)
 
-# Shown in the result table in place of a measurement when a nucleus has no statistics row. Every
+# Shown in the result table in place of a measurement when a nucleus was stored without any. Every
 # cell of that table is a preformatted string and the sort key falls back to text comparison for
 # anything that is not a number, so this sorts as one block rather than breaking the column
 NO_STATISTICS = "Not calculated"
@@ -28,6 +27,48 @@ NO_COLOCALIZATION = "n/a"
 # column reads without its header, and so it sorts into two blocks
 CLIPPED_BY_BORDER = "clipped"
 NOT_CLIPPED_BY_BORDER = "whole"
+
+
+# The columns of the two result tables, in the order the rows below are written -- schema version 6.
+# Rows are handed over as {column: value} and a column left out is stored as NULL, so a caller names
+# what it stores instead of counting positions
+_GENERAL_COLUMNS = ("hash", "image", "auto", "channel", "center_x", "center_y", "width", "height",
+                    "detection_method")
+_INTENSITY_COLUMNS = ("area", "intensity_average", "intensity_median", "intensity_maximum",
+                      "intensity_minimum", "intensity_std")
+_ELLIPSE_COLUMNS = ("ellipse_center_x", "ellipse_center_y", "ellipse_major", "ellipse_minor",
+                    "ellipse_angle")
+NUCLEUS_COLUMNS = (_GENERAL_COLUMNS + ("match",) + _INTENSITY_COLUMNS
+                   + ("eccentricity", "roundness") + _ELLIPSE_COLUMNS
+                   + ("ellipse_area", "orientation_vector_x", "orientation_vector_y",
+                      "ellipticity"))
+FOCUS_COLUMNS = (_GENERAL_COLUMNS + ("associated", "match", "co_localized") + _INTENSITY_COLUMNS
+                 + _ELLIPSE_COLUMNS)
+# What get_statistics_for_roi answers with, whichever table the row is in. A focus has no value for
+# the columns only nuclei are measured by, and answers None there
+STATISTICS_COLUMNS = (("hash", "image") + _INTENSITY_COLUMNS + ("eccentricity", "roundness")
+                      + _ELLIPSE_COLUMNS + ("ellipse_area", "orientation_vector_x",
+                                            "orientation_vector_y", "ellipticity"))
+
+
+class StoredROI(NamedTuple):
+    """One stored nucleus or focus, without its measurements."""
+    hash: int
+    image: str
+    auto: int
+    channel: str
+    center_x: float
+    center_y: float
+    width: int
+    height: int
+    #: The nucleus a focus lies in. None for a nucleus -- and for a focus outside every nucleus, so
+    #: ask is_nucleus, never this, what the row is
+    associated: Optional[int]
+    detection_method: str
+    match: Optional[float]
+    co_localized: Optional[int]
+    #: True when the row comes from the nuclei table
+    is_nucleus: bool
 
 
 class Specifiers(Enum):
@@ -63,6 +104,13 @@ class Connector:
         # existing one must not be stamped without the user asking. See schema_version
         self.created = not os.path.isfile(self.path)
         self.connection, self.cursor = self.connect_to_database(protected, self.path)
+        # Before anything else touches the file: results stored before schema version 6 are not
+        # readable here, and create_tables would put empty tables beside them
+        try:
+            schema_version.refuse_outdated(self.connection, self.path)
+        except BaseException:
+            self.connection.close()
+            raise
         # Set the cache size to 50000 pages (2 GB)
         self.cursor.execute("PRAGMA cache_size=50000;")
         # Load needed scripts
@@ -264,28 +312,18 @@ class Connector:
 
         The script it used to run needed several statements only because it built a temporary
         VIEW to find the hashes that no other image shares. A subquery says the same thing, so
-        this is three ordinary statements that run inside the caller's transaction and commit
+        these are ordinary statements that run inside the caller's transaction and commit
         when the caller does.
 
-        **Why points are deleted by a subquery and not by hash**: hash(roi) is md5(channel + area)
-        and carries no image, so two images holding an identical focus in the same channel share
-        one hash -- 4388 such hashes in the live database -- and the points table has no image
-        column, so they share ONE set of points. Deleting by hash alone removed the other image's
-        geometry and left its roi row standing with nothing under it: 57 such rows existed across
-        33 images, and the manual editor raised "ROI ... does not contain any points!" on them.
+        The areas go first, and only those no other image shares -- see core.database.areas.
 
         :param image: md5 hash of the image
         :return: None
         """
-        self.cursor.execute(
-            "DELETE FROM points WHERE hash IN ("
-            "    SELECT hash FROM roi WHERE image = ?"
-            "    AND hash NOT IN (SELECT hash FROM roi WHERE image <> ?))",
-            (image, image))
-        # BY IMAGE, not by hash: statistics has an image column, so the row belonging to another
-        # image with the same hash must survive
-        self.cursor.execute("DELETE FROM statistics WHERE image = ?", (image,))
-        self.cursor.execute("DELETE FROM roi WHERE image = ?", (image,))
+        areas.delete_areas(self.cursor, [image])
+        # BY IMAGE, not by hash: the row of another image with the same hash must survive
+        self.cursor.execute("DELETE FROM foci WHERE image = ?", (image,))
+        self.cursor.execute("DELETE FROM nuclei WHERE image = ?", (image,))
         # A re-analysis may compare different pairs than the last one did, so the old pairs go too
         # -- a pair left behind would be offered in the table's pair selector with no rows under it
         self.cursor.execute("DELETE FROM colocalization WHERE image = ?", (image,))
@@ -301,11 +339,6 @@ class Connector:
         aggregate, and that method's parameter check rejects both. The per-nucleus percentage is
         derived here from the per-focus rows instead of being stored, so the two cannot disagree.
 
-        The image is compared against the bound value on BOTH sides rather than joined column to
-        column: ``roi.image`` is declared INTEGER and ``colocalization.image`` TEXT, and a
-        column-to-column comparison would apply numeric affinity to one of them. Binding the md5
-        is what every other query against ``roi.image`` does, so it matches the same rows.
-
         Foci marked "Removed" are left out, exactly as count_foci_for_nucleus_and_channel leaves
         them out -- the percentage must describe the foci the Foci column counts.
 
@@ -316,11 +349,11 @@ class Connector:
             no focus in either channel is absent: it has nothing to co-localize
         """
         rows = self.cursor.execute(
-            "SELECT r.associated, COUNT(*), COUNT(c.partner) "
-            "FROM colocalization AS c JOIN roi AS r ON r.hash = c.focus AND r.image = ? "
+            "SELECT f.associated, COUNT(*), COUNT(c.partner) "
+            "FROM colocalization AS c JOIN foci AS f ON f.hash = c.focus AND f.image = ? "
             "WHERE c.image = ? AND c.channel_a = ? AND c.channel_b = ? "
-            "AND r.associated IS NOT NULL AND r.detection_method IS NOT 'Removed' "
-            "GROUP BY r.associated",
+            "AND f.associated IS NOT NULL AND f.detection_method IS NOT 'Removed' "
+            "GROUP BY f.associated",
             (image, image, channel_a, channel_b)).fetchall()
         return {int(nucleus): (total, partnered) for nucleus, total, partnered in rows}
 
@@ -807,16 +840,14 @@ class Requester(DatabaseInteractor):
         :param md5: The md5 hash of the image
         :return: List of database entries for each nucleus
         """
-        return [int(x[0]) for x in self.connector.get_view_from_table("hash", "roi",
-                                                                      (("associated", Specifiers.IS,
-                                                                        Specifiers.NULL),
-                                                                       ("image", Specifiers.EQUALS, md5)))]
+        return [int(x[0]) for x in self.connector.get_view_from_table(
+            "hash", "nuclei", ("image", Specifiers.EQUALS, md5))]
 
     def get_hashes_of_associated_foci(self, nucleus: str, image: str) -> List[str]:
         """
         Method to get the hashes of associated foci for the given nucleus
 
-        The image is REQUIRED and is half of the roi table's primary key. A roi hash is derived
+        The image is REQUIRED and is half of the foci table's primary key. A roi hash is derived
         from the channel name and the AREA, so two images holding a roi with an identical run list
         hash to the same value -- by design, which is what PRIMARY KEY ("hash", "image") is for.
         Without the image this returns the foci of every image whose nucleus hashes the same.
@@ -825,9 +856,9 @@ class Requester(DatabaseInteractor):
         :param image: The md5 hash of the image the nucleus belongs to
         :return: List of all focus hashes
         """
-        return [x[0] for x in self.connector.get_view_from_table("hash", "roi",
-                                                                 (("associated", Specifiers.EQUALS, nucleus),
-                                                                  ("image", Specifiers.EQUALS, image)))]
+        return [x[0] for x in self.connector.get_view_from_table(
+            "hash", "foci", (("associated", Specifiers.EQUALS, nucleus),
+                             ("image", Specifiers.EQUALS, image)))]
 
     def count_foci_for_nucleus_and_channel(self, nucleus: int, channel: str, image: str) -> int:
         """
@@ -842,7 +873,7 @@ class Requester(DatabaseInteractor):
         :param image: The md5 hash of the image the nucleus belongs to
         :return: The number of associated foci
         """
-        return self.connector.count_instances("hash", "roi", (
+        return self.connector.count_instances("hash", "foci", (
             ("associated", Specifiers.EQUALS, nucleus), ("channel", Specifiers.EQUALS, channel),
             ("image", Specifiers.EQUALS, image),
             ("detection_method", Specifiers.NOTEQUALS, "Removed")))
@@ -856,15 +887,34 @@ class Requester(DatabaseInteractor):
         return [x[0] for x in self.connector.get_view_from_table("md5", "images",
                                                                  ("modified", Specifiers.EQUALS, "1"))]
 
-    def get_associated_roi(self, image: str) -> List[Tuple]:
+    def _stored_roi(self, table: str, where: Tuple) -> List[StoredROI]:
+        """
+        Method to read rows of one result table as StoredROI
+
+        :param table: "nuclei" or "foci"
+        :param where: The condition
+        :return: The rows, with None for what the table has no column for
+        """
+        nucleus = table == "nuclei"
+        columns = _GENERAL_COLUMNS + (("match",) if nucleus
+                                      else ("associated", "match", "co_localized"))
+        found = []
+        for row in self.connector.get_view_from_table(columns, table, where):
+            values = dict(zip(columns, row))
+            values.setdefault("associated", None)
+            values.setdefault("co_localized", None)
+            found.append(StoredROI(is_nucleus=nucleus, **values))
+        return found
+
+    def get_associated_roi(self, image: str) -> List[StoredROI]:
         """
         Method to get information about the ROI associated with this image
 
         :param image: The image to get the ROI for
-        :return: The retrieved information
+        :return: Its nuclei, then its foci
         """
-        return self.connector.get_view_from_table(Specifiers.ALL, "roi",
-                                                  ("image", Specifiers.EQUALS, image))
+        where = ("image", Specifiers.EQUALS, image)
+        return self._stored_roi("nuclei", where) + self._stored_roi("foci", where)
 
     def get_channels(self, image: str) -> List[Tuple]:
         """
@@ -921,7 +971,7 @@ class Requester(DatabaseInteractor):
 
         The share counts the foci of BOTH channels of the pair: a nucleus with 3 foci in one
         channel, 2 in the other and 2 pairs between them is 4 of 5, 80 %. That is the definition
-        roi.match used, except that each focus now counts towards its OWN nucleus -- the old pass
+        roi.match, now nuclei.match, used, except that each focus now counts towards its OWN nucleus -- the old pass
         credited both foci of a pair to the nucleus of the first one.
 
         :param image: The md5 hash of the image
@@ -982,7 +1032,7 @@ class Requester(DatabaseInteractor):
         # on open rather than reporting which image had no main channel
         return rows[0][0] if rows else None
 
-    def get_roi_info(self, roi: int, image: str) -> Tuple:
+    def get_roi_info(self, roi: int, image: str) -> Optional[StoredROI]:
         """
         Method to get general information about the roi
 
@@ -997,34 +1047,37 @@ class Requester(DatabaseInteractor):
         :param image: The md5 hash of the image the roi belongs to
         :return: The retrieved information
         """
-        rows = self.connector.get_view_from_table(Specifiers.ALL, "roi",
-                                                  (("hash", Specifiers.EQUALS, roi),
-                                                   ("image", Specifiers.EQUALS, image)))
+        where = (("hash", Specifiers.EQUALS, roi), ("image", Specifiers.EQUALS, image))
+        rows = self._stored_roi("nuclei", where) or self._stored_roi("foci", where)
         return rows[0] if rows else None
 
     def get_statistics_for_roi(self, roi: int, image: str) -> Tuple:
         """
         Method to get the statistics for the given roi
 
-        The image is REQUIRED -- see get_hashes_of_associated_foci, and the statistics table
-        carries the same composite key. The AREA cannot differ between the images sharing a hash,
+        The image is REQUIRED -- see get_hashes_of_associated_foci. The AREA cannot differ between the images sharing a hash,
         since the area is what the hash is derived from, but the INTENSITIES can: they are read
         out of that image's own pixels. Measured on the testing database, of 2270 statistics
         hashes spanning more than one image, 0 disagree on area and 575 disagree on intensity.
 
         :param roi: The roi hash to get the statistics for
         :param image: The md5 hash of the image the roi belongs to
-        :return: The statistics
+        :return: The statistics, in the order of STATISTICS_COLUMNS, or None if the roi is not
+            stored or was stored without any
         """
-        stats = self.connector.get_view_from_table(Specifiers.ALL, "statistics",
-                                                  (("hash", Specifiers.EQUALS, roi),
-                                                   ("image", Specifiers.EQUALS, image)))
+        where = (("hash", Specifiers.EQUALS, roi), ("image", Specifiers.EQUALS, image))
+        # The foci first: they outnumber the nuclei a hundred to one
+        columns = tuple(x for x in STATISTICS_COLUMNS if x in FOCUS_COLUMNS)
+        stats = [tuple(dict(zip(columns, row)).get(x) for x in STATISTICS_COLUMNS)
+                 for row in self.connector.get_view_from_table(columns, "foci", where)]
+        stats = stats or self.connector.get_view_from_table(STATISTICS_COLUMNS, "nuclei", where)
         # None, not (): an empty tuple is falsy AND indexable-with-IndexError, so it read as a
         # row that happens to be empty. Every accessor in this class now answers None for "no such
         # row" -- see get_info_for_image for where the convention was first written down
-        return stats[0] if stats else None
+        # The area is what tells a measured row from one stored without measurements
+        return stats[0] if stats and stats[0][2] is not None else None
 
-    def get_points_for_roi(self, roi: ROI) -> List[Tuple]:
+    def get_points_for_roi(self, roi: int) -> List[Tuple]:
         """
         Method to get the points of a roi
 
@@ -1128,7 +1181,7 @@ class Requester(DatabaseInteractor):
             LOGGER.error("No active non-main channel for image %s -- its result table will be "
                          "empty despite %d nuclei", image, len(nucs))
         # Once per image, like the scale: one aggregate query for every nucleus. None means the
-        # image predates per-pair storage and the cell falls back to roi.match below
+        # image predates per-pair storage and the cell falls back to nuclei.match below
         coloc = self.colocalization_cells(image, pair)
         rows = []
         for nuc in nucs:
@@ -1138,9 +1191,9 @@ class Requester(DatabaseInteractor):
             general = self.get_roi_info(nuc, image)
             # None means the hash came back from get_nuclei_hashes_for_image but its roi row is
             # gone -- there is no row to render, so the nucleus is skipped loudly rather than
-            # raising three frames further down on general[10]
+            # raising three frames further down
             if general is None:
-                LOGGER.warning("No roi row for nucleus %s of image %s -- skipped in the result "
+                LOGGER.warning("No stored row for nucleus %s of image %s -- skipped in the result "
                                "table", nuc, image)
                 continue
             # Get nucleus statistics
@@ -1151,34 +1204,26 @@ class Requester(DatabaseInteractor):
                 share = coloc.get(nuc)
                 match = NO_COLOCALIZATION if share is None else f"{share * 100:.2f}"
             # LEGACY: an image analysed before 2026-09-24 has no pairs and carries ONE value per
-            # nucleus in roi.match, computed on its first two foci channels. RW ruled it is shown
-            # as it is rather than recomputed. roi.match is -1 when the image has a single
+            # nucleus in nuclei.match, computed on its first two foci channels. RW ruled it is shown
+            # as it is rather than recomputed. It is -1 when the image has a single
             # channel, where co-localization is not a meaningful concept, and None when it was never
             # computed -- which is also what this build writes -- and both render as
             # NO_COLOCALIZATION. The test is explicit rather than a truthiness check because a
             # match of exactly 0 is a real measurement -- "these foci co-localize with nothing" --
             # and used to be reported as 100 % by the old
             # `general[10] * 100 if general[10] else 100`, which caught 0 along with the sentinels
-            elif general[10] is None or general[10] == -1:
+            elif general.match is None or general.match == -1:
                 match = NO_COLOCALIZATION
             else:
-                match = f"{general[10] * 100:.2f}"
+                match = f"{general.match * 100:.2f}"
             # Create row for this nucleus. get_statistics_for_roi returns None for a nucleus
-            # with no statistics row (an empty tuple until 2026-08-17), so every stats[] below
+            # stored without measurements, so every stats[] below
             # would raise and take the whole result table with it. The row is kept and the affected cells say so instead:
             # the nucleus exists and its foci counts are still countable.
             #
-            # The MISSING-ROW case is not the only one. A row can exist with NULL ellipse columns:
-            # calculate_ellipse_parameters runs only for roi marked main, and a focus that lies
-            # outside every nucleus is stored with `associated = NULL` -- which is how a nucleus is
-            # spelled, so get_nuclei_hashes_for_image hands it back here as one. `stats` is then
-            # truthy and float(None) raised, taking the result table down. Reported from real use on
-            # 2026-08-22, with the quality check switched off; with it on, delete_unassociated_foci
-            # removes exactly those foci, which is why it had never surfaced.
-            #
-            # Widening this guard stops the crash, and that is ALL it does. The real defect is that
-            # `associated IS NULL` means both "this is a nucleus" and "this focus belongs to
-            # nothing", and repairing that touches stored data.
+            # Single measurements can be NULL in a measured row as well, so every cell is guarded on
+            # its own. Until schema version 6 a focus outside every nucleus reached this point as a
+            # nucleus, without ellipse values, and took the result table down
             if stats:
                 # Center Y and Center X go through the same :.2f as every other numeric column.
                 # get_center returns round(...), which under @njit yields a float for some ROI, and
@@ -1229,7 +1274,7 @@ class Requester(DatabaseInteractor):
                 # cell held until 2026-09-14 under a header reading "Area". The two differ by
                 # exactly the fit ratio that used to be displayed as Ellipticity[%]: measured
                 # 0.95 to 1.38 on the real database, so up to 38 % apart. RW: display the actual
-                # area. The ellipse area stays in the statistics table and is simply not shown.
+                # area. The ellipse area stays stored and is simply not shown.
                 measurements = [_measure(stats[11]), _measure(stats[10]),
                                 _measure(stats[2], 1 / area_factor),
                                 _measure(ellipticity, 100), _measure(stats[14]),
@@ -1256,9 +1301,9 @@ class Requester(DatabaseInteractor):
         Three cases, and the first is the one that needs saying:
 
         * **no pair requested, and the image has no pairs**: None. The image was analysed before
-          pairs existed, and its cells show the single stored ``roi.match`` value -- RW ruled on
+          pairs existed, and its cells show the single stored ``nuclei.match`` value -- RW ruled on
           2026-09-24 that those are shown as they are, not recomputed. It is also what an image
-          analysed with fewer than two foci channels gets, and there ``roi.match`` is NULL;
+          analysed with fewer than two foci channels gets, and there it is NULL;
         * **no pair requested, and the image has pairs**: its first pair;
         * **a pair requested**: that pair, or an empty mapping -- every cell "n/a" -- when this
           image did not compare it. Deliberately so for an image from before pairs existed as
@@ -1267,7 +1312,7 @@ class Requester(DatabaseInteractor):
 
         :param image: The md5 hash of the image
         :param pair: The pair asked for, or None for each image's own first pair
-        :return: {nucleus hash: share}, or None to fall back to roi.match
+        :return: {nucleus hash: share}, or None to fall back to nuclei.match
         """
         pairs = self.get_colocalization_pairs(image)
         if pair is None:
@@ -1490,35 +1535,32 @@ class Inserter(DatabaseInteractor):
         self.connector.insert_or_replace_into("channels", ("md5", "index_", "name", "active", "main"),
                                               (image, index, name, active, main))
 
-    def save_roi_to_database(self,
-                             roi_data: List,
-                             line_data: List,
-                             stat_data: List) -> None:
+    def save_roi_to_database(self, nuclei: List[Dict[str, Any]], foci: List[Dict[str, Any]],
+                             line_data: List) -> None:
         """
+        Method to save nuclei and foci with their areas
 
-        :param roi_data: The general ROI data
+        :param nuclei: The nuclei, as {column: value} over NUCLEUS_COLUMNS
+        :param foci: The foci, as {column: value} over FOCUS_COLUMNS
         :param line_data: The ROI line data
-        :param stat_data: The ROI statistics data
         :return: None
         """
-        self.save_general_roi_data(roi_data)
+        self.save_nuclei(nuclei)
+        self.save_foci(foci)
         self.save_roi_line_data(line_data)
-        self.save_roi_statistics(stat_data)
 
-    def save_roi_data_for_image(self, image: str,
-                                roi_data: List,
-                                line_data: List,
-                                stat_data: List) -> None:
+    def save_roi_data_for_image(self, image: str, nuclei: List[Dict[str, Any]],
+                                foci: List[Dict[str, Any]], line_data: List) -> None:
         """
         Method to save the roi of the given image to the database
 
         :param image: The md5 hash of the image
-        :param roi_data: The general ROI data
+        :param nuclei: The nuclei, as save_roi_to_database takes them
+        :param foci: The foci, as save_roi_to_database takes them
         :param line_data: The ROI line data
-        :param stat_data: The ROI statistics data
         :return: None
         """
-        self.save_roi_to_database(roi_data, line_data, stat_data)
+        self.save_roi_to_database(nuclei, foci, line_data)
         self.connector.update("images", ("analysed", True), ("md5", Specifiers.EQUALS, image))
 
     def save_colocalization(self, image: str, pairs: Iterable[Tuple[str, str]],
@@ -1570,20 +1612,41 @@ class Inserter(DatabaseInteractor):
         self.connector.update("images", ("analysed", analysed),
                               ("md5", Specifiers.EQUALS, image))
 
-    def save_general_roi_data(self, roi_data: List) -> None:
+    def save_nuclei(self, nuclei: List[Dict[str, Any]]) -> None:
         """
-        Method to save the given general ROI data to the database
+        Method to save the given nuclei
 
-        :param roi_data: The general ROI data to save
+        :param nuclei: One {column: value} per nucleus, over NUCLEUS_COLUMNS
         :return: None
         """
-        # Nothing detected in this image -- the isinstance check below indexes element 0
-        if not roi_data:
-            return
-        self.connector.insert_or_replace_into("roi", ("hash", "image", "auto", "channel",
-                                                      "center_x", "center_y", "width", "height",
-                                                      "associated", "detection_method", "match", "co_localized"),
-                                              roi_data, isinstance(roi_data[0], tuple))
+        self._save_rows("nuclei", NUCLEUS_COLUMNS, nuclei)
+
+    def save_foci(self, foci: List[Dict[str, Any]]) -> None:
+        """
+        Method to save the given foci
+
+        :param foci: One {column: value} per focus, over FOCUS_COLUMNS
+        :return: None
+        """
+        self._save_rows("foci", FOCUS_COLUMNS, foci)
+
+    def _save_rows(self, table: str, columns: Tuple[str, ...], rows: List[Dict[str, Any]]) -> None:
+        """
+        Method to save rows given as {column: value}
+
+        :param table: The table
+        :param columns: Its columns. One a row leaves out is stored as NULL
+        :param rows: The rows; none is not an error, an image can hold nothing
+        :return: None
+        :raises ValueError: if a row names a column the table does not have -- it would be dropped
+            in silence otherwise, and a focus handed over as a nucleus is exactly that mistake
+        """
+        for row in rows:
+            unknown = set(row) - set(columns)
+            if unknown:
+                raise ValueError(f"no column {', '.join(sorted(unknown))} in {table}")
+        self.connector.insert_or_replace_into(
+            table, columns, [tuple(row.get(x) for x in columns) for row in rows], True)
 
     def save_roi_line_data(self, line_data: List) -> None:
         """
@@ -1604,25 +1667,6 @@ class Inserter(DatabaseInteractor):
         else:
             self.connector.insert_or_replace_into("points", ("hash", "row", "column_", "width"),
                                                   line_data, True)
-
-    def save_roi_statistics(self, stat_data: List) -> None:
-        """
-        Method to save the given statistics data
-
-        :param stat_data: The data to save
-        :return: None
-        """
-        # Nothing detected in this image -- the isinstance check below indexes element 0
-        if not stat_data:
-            return
-        self.connector.insert_or_replace_into("statistics", ("hash", "image", "area", "intensity_average",
-                                                             "intensity_median", "intensity_maximum",
-                                                             "intensity_minimum", "intensity_std", "eccentricity",
-                                                             "roundness", "ellipse_center_x", "ellipse_center_y",
-                                                             "ellipse_major", "ellipse_minor", "ellipse_angle",
-                                                             "ellipse_area", "orientation_vector_x",
-                                                             "orientation_vector_y", "ellipticity"),
-                                              stat_data, isinstance(stat_data[0], tuple))
 
     def remove_image_from_group(self, image: str, experiment: str) -> None:
         """
@@ -1708,35 +1752,44 @@ class Inserter(DatabaseInteractor):
         """
         self.connector.update("images", ("experiment", experiment), ("md5", Specifiers.EQUALS, image))
 
-    def associate_focus_with_nucleus(self, nucleus: int, focus: int) -> None:
+    def associate_focus_with_nucleus(self, nucleus: int, focus: int, image: str) -> None:
         """
         Method to associate the given focus-nucleus pair
 
+        The image is REQUIRED, as for delete_roi_from_database: another image can hold a focus of the
+        same hash, and by hash alone that one was given this image's nucleus as well.
+
         :param nucleus: Hash of the nucleus
         :param focus: Hash of the focus
+        :param image: The md5 hash of the image both belong to
         :return: None
         """
-        self.connector.update("roi", ("associated", nucleus), ("hash", Specifiers.EQUALS, focus))
+        self.connector.update("foci", ("associated", nucleus),
+                              (("hash", Specifiers.EQUALS, focus),
+                               ("image", Specifiers.EQUALS, image)))
 
-    def reset_nucleus_focus_association(self, nucleus: int) -> None:
+    def reset_nucleus_focus_association(self, nucleus: int, image: str) -> None:
         """
         Function to disassociate all foci from the given nucleus
 
         :param nucleus: Hash of the nucleus
+        :param image: The md5 hash of the image it belongs to -- see associate_focus_with_nucleus
         :return: None
         """
-        self.connector.update("roi", ("associated", Specifiers.NULL),
-                              ("associated", Specifiers.EQUALS, nucleus))
+        self.connector.update("foci", ("associated", Specifiers.NULL),
+                              (("associated", Specifiers.EQUALS, nucleus),
+                               ("image", Specifiers.EQUALS, image)))
 
-    def reset_nuclei_foci_associations(self, nuclei: Tuple[int]) -> None:
+    def reset_nuclei_foci_associations(self, nuclei: Iterable[int], image: str) -> None:
         """
         Function to disassociate all foci from the given nuclei
 
         :param nuclei: List of nucleus hashes
+        :param image: The md5 hash of the image they belong to
         :return: None
         """
         for nucleus in nuclei:
-            self.reset_nucleus_focus_association(nucleus)
+            self.reset_nucleus_focus_association(nucleus, image)
 
     def delete_roi_from_database(self, ident: int, image: str) -> None:
         """
@@ -1750,53 +1803,37 @@ class Inserter(DatabaseInteractor):
         :param image: The md5 hash of the image the roi belongs to
         :return: None
         """
-        self.delete_roi_data(ident, image)
+        # The area first: the row is what says that it is this image's
         self.delete_roi_points(ident, image)
-        self.delete_roi_statistics(ident, image)
+        self.delete_roi_data(ident, image)
 
     def delete_roi_data(self, ident: int, image: str) -> None:
         """
-        Method to remove the given roi of the given image from the roi table
+        Method to remove the given roi of the given image, with its measurements
+
+        From both tables: a hash covers the channel, so it is in one of them, and the caller does
+        not have to know which.
 
         :param ident: The md5 hash of the roi
         :param image: The md5 hash of the image the roi belongs to
         :return: None
         """
-        self.connector.delete("roi", (("hash", Specifiers.EQUALS, ident),
-                                      ("image", Specifiers.EQUALS, image)))
+        for table in ("nuclei", "foci"):
+            self.connector.delete(table, (("hash", Specifiers.EQUALS, ident),
+                                          ("image", Specifiers.EQUALS, image)))
 
     def delete_roi_points(self, ident: int, image: str) -> None:
         """
         Method to delete the saved area data of the given roi
 
-        **Only when no other image's roi carries the same hash.** The points table keys on
-        (hash, row, column_) and has no image column, so identically-hashed roi on two images share
-        one set of rows; deleting them for one image left the other with a roi row and no area, and
-        the manual editor raised on it. The rows stay until the last holder of the hash goes.
+        **Only when no other image's roi carries the same hash** -- see core.database.areas. Call it
+        while the roi is still stored.
 
         :param ident: The md5 hash of the roi
         :param image: The md5 hash of the image the roi belongs to
         :return: None
         """
-        shared = self.connector.count_instances(
-            "hash", "roi", (("hash", Specifiers.EQUALS, ident),
-                            ("image", Specifiers.NOTEQUALS, image)))
-        if shared:
-            LOGGER.debug("Keeping the points of roi %s: %d other image(s) share its hash",
-                         ident, shared)
-            return
-        self.connector.delete("points", ("hash", Specifiers.EQUALS, ident))
-
-    def delete_roi_statistics(self, ident: int, image: str) -> None:
-        """
-        Method to delete the saved roi statistics
-
-        :param ident: The md5 hash of the roi
-        :param image: The md5 hash of the image the roi belongs to
-        :return: None
-        """
-        self.connector.delete("statistics", (("hash", Specifiers.EQUALS, ident),
-                                             ("image", Specifiers.EQUALS, image)))
+        areas.delete_areas(self.connector.cursor, [image], ident)
 
     def reset_database(self) -> None:
         """

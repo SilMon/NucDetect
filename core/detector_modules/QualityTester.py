@@ -1,6 +1,6 @@
 import time
 import warnings
-from typing import Dict, Union, List, Iterable, Tuple, Any, Callable
+from typing import Dict, Union, List, Iterable, Optional, Tuple, Any, Callable
 
 import numpy as np
 from numpy import ndarray
@@ -8,6 +8,7 @@ from numpy import ndarray
 from core.logging_config import get_logger
 from core.detector_modules.ImageLoader import dtype_max
 from core.roi.ROI import ROI
+from core.settings_types import AnalysisSettings
 
 LOGGER = get_logger(__name__)
 
@@ -52,7 +53,7 @@ class QualityTester:
     """
     Class to check the quality of found nuclei and foci
     """
-    STANDARD_SETTINGS = {
+    STANDARD_SETTINGS: AnalysisSettings = {
         # A "max_channel_intensity": 255 entry stood here until 2026-08-15. Nothing in core/ or
         # gui/ ever read it, and its name promised exactly the per-dtype ceiling that
         # _get_values_dict already computes correctly as np.iinfo(channel.dtype).max -- so wiring
@@ -97,7 +98,7 @@ class QualityTester:
     }
 
     def __init__(self, channels: List[np.ndarray] = None, channel_names: List[str] = None,
-                 roi: Iterable[ROI] = None, settings: Dict[str, Union[str, int, float, Callable]] = None):
+                 roi: Iterable[ROI] = None, settings: Optional[AnalysisSettings] = None):
         self.channels = channels
         self.channel_names = channel_names
         self.roi = roi
@@ -117,7 +118,7 @@ class QualityTester:
     def set_roi(self, roi: List[ROI]) -> None:
         self.roi = roi
 
-    def set_settings(self, settings: Dict) -> None:
+    def set_settings(self, settings: AnalysisSettings) -> None:
         """
         Method to set the settings, and to rebind the reporting callable that goes with them
 

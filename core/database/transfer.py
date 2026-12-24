@@ -20,14 +20,12 @@ complete. Everything hangs off the image's md5, except the geometry, which hangs
     images.md5 ─┬─ channels.md5
                 ├─ encountered_names.md5
                 ├─ groups.image
-                ├─ statistics.image
                 ├─ colocalization_pairs.image, colocalization.image   (schema v3)
-                └─ roi.image ── roi.hash ── points.hash
+                └─ nuclei.image, foci.image ── hash ── points.hash   (schema v6)
 
-**`roi.image`, `statistics.image` and `groups.image` are declared INTEGER and hold the md5 TEXT**
-(verified against the live database 2026-09-22). SQLite's type affinity stores them intact, which
-is why this has never failed -- but it means a join written expecting integers would silently match
-nothing, so every comparison here is on the value as stored.
+**Both databases have to be at the current schema version.** The rows are copied column by position,
+and a database from before version 6 keeps its results in other tables, which would transfer the
+image and leave its results behind. Such a file is refused; it has to be converted first.
 
 WHAT IS DELIBERATELY NOT TRANSFERRED: `settings`. It is per-database configuration, not analysis
 data, and a new database gets its own standard settings when it is created. Carrying the source's
@@ -41,22 +39,26 @@ main.x`` do the work inside the engine.
 """
 import os
 import sqlite3
+from contextlib import closing
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
+
+from core.database import areas, schema_version
 
 #: The tables carrying one image's analysis data, in FOREIGN-KEY-SAFE INSERT ORDER -- parents
 #: before children. The reverse of this order is the safe DELETE order, which is why it is a list
 #: and not a set. Each entry is (table, the WHERE clause selecting one image's rows).
 #:
-#: `points` is selected through `roi` because it has no image column of its own: its only link to
-#: an image is the roi hash. That subquery is the reason `points` must be deleted BEFORE `roi` on
-#: a move -- once the roi rows are gone there is nothing left to identify the points by.
+#: `points` is selected through `nuclei` and `foci` because it has no image column of its own: its
+#: only link to an image is the roi hash. That subquery is the reason `points` must be deleted
+#: BEFORE them on a move -- once those rows are gone nothing is left to identify the points by.
 IMAGE_TABLES: List[tuple] = [
     ("images", "md5 IN ({placeholders})"),
     ("encountered_names", "md5 IN ({placeholders})"),
     ("channels", "md5 IN ({placeholders})"),
-    ("roi", "image IN ({placeholders})"),
-    ("statistics", "image IN ({placeholders})"),
-    ("points", "hash IN (SELECT hash FROM {schema}.roi WHERE image IN ({placeholders}))"),
+    ("nuclei", "image IN ({placeholders})"),
+    ("foci", "image IN ({placeholders})"),
+    ("points", "hash IN (SELECT hash FROM {schema}.nuclei WHERE image IN ({placeholders}) "
+               "UNION SELECT hash FROM {schema}.foci WHERE image IN ({placeholders}))"),
     ("groups", "image IN ({placeholders})"),
     # Schema version 3. Forgetting these two here is the failure that would not show: a transfer
     # would complete, report success, and the image would arrive with its co-localization gone
@@ -140,6 +142,7 @@ def transfer_images(source: str, target: str, md5s: Iterable[str],
         leaves the source intact -- RW's *copy*
     :return: What was done, per table
     :raises FileNotFoundError: if either database is missing
+    :raises schema_version.OutdatedDatabase: if either has to be converted first
     :raises sqlite3.DatabaseError: if the transfer fails, having changed nothing
     """
     md5s = list(dict.fromkeys(md5s))          # de-duplicated, order preserved
@@ -148,6 +151,9 @@ def transfer_images(source: str, target: str, md5s: Iterable[str],
     for path, label in ((source, "source"), (target, "target")):
         if not os.path.isfile(path):
             raise FileNotFoundError(f"{label} database does not exist: {path}")
+        with closing(sqlite3.connect(f"file:{path.replace(os.sep, '/')}?mode=ro",
+                                     uri=True)) as checked:
+            schema_version.refuse_outdated(checked, path)
 
     present = images_in_target(target, md5s)
     holders = ",".join("?" * len(md5s))
@@ -184,7 +190,8 @@ def transfer_images(source: str, target: str, md5s: Iterable[str],
             def selecting(table: str, where: str, images: Sequence[str]) -> Tuple[str, tuple]:
                 """The WHERE clause and parameters choosing `images`' rows of `table`"""
                 clause = where.format(placeholders=",".join("?" * len(images)), schema="main")
-                values = tuple(images)
+                # One set of parameters per place the images are named in -- points names them twice
+                values = tuple(images) * where.count("{placeholders}")
                 # SCOPED TO THE EXPERIMENT, since 2026-09-24. `groups` holds one row per image PER
                 # EXPERIMENT, and selecting it by image alone carried -- and on a migrate DELETED --
                 # the image's memberships of every other experiment too. Found while building the
@@ -213,11 +220,17 @@ def transfer_images(source: str, target: str, md5s: Iterable[str],
                         f"SELECT DISTINCT image FROM main.groups WHERE image IN ({holders})"
                         f"{other}", params + (() if experiment is None else (experiment,))))
                 leaving = [md5 for md5 in md5s if md5 not in shared]
-                # Reverse order: points before roi, because points are identified THROUGH roi
+                # Reverse order: points before nuclei and foci, which identify them
                 for table, where in reversed(tables):
                     images = md5s if table == "groups" else leaving
                     if not images:
                         removed[table] = 0
+                        continue
+                    if table == "points":
+                        # Not the selection that was copied: an area an image that STAYS shares has
+                        # to stay as well. Selected by hash alone, it went with the leaving image
+                        # until 2026-12-24, and the other image's focus had none any more
+                        removed[table] = areas.delete_areas(con.cursor(), images)
                         continue
                     clause, values = selecting(table, where, images)
                     cur = con.execute(f"DELETE FROM main.{table} WHERE {clause}", values)

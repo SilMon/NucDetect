@@ -10,13 +10,14 @@ from skimage.segmentation import watershed
 from core.DataProcessing import create_circular_mask
 from core.detector_modules.AreaMapper import AreaMapper
 from core.progress import ITERMAX_BOUNDS, NUCLEUS_BOUNDS, NO_PROGRESS
+from core.settings_types import AnalysisSettings
 
 
 class NucleusMapper(AreaMapper):
     """
     Class to detect foci on image channels
     """
-    STANDARD_SETTINGS = {
+    STANDARD_SETTINGS: AnalysisSettings = {
         "iterations": 5,
         "mask_size": 7,
         "percent_hmax": 0.05,

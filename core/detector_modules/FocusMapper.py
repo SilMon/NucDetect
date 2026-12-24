@@ -12,6 +12,7 @@ from skimage.morphology import white_tophat
 
 from core.detector_modules.AreaMapper import AreaMapper
 from core.progress import FOCI_IP_BOUNDS
+from core.settings_types import AnalysisSettings
 
 
 class FocusMapper(AreaMapper):
@@ -19,7 +20,7 @@ class FocusMapper(AreaMapper):
     Class to detect foci on image channels
     """
     # No __slots__ -- see the note on AreaMapper for why the hierarchy does not use them.
-    STANDARD_SETTINGS = {
+    STANDARD_SETTINGS: AnalysisSettings = {
         "use_smoothing": False,
         # The six keys preprocess_channel indexes under `use_smoothing`, added 2026-09-15. They
         # were read with [] and declared nowhere, which is the `use_signal_improvement` trap in
@@ -152,7 +153,7 @@ class FocusMapper(AreaMapper):
 
     @staticmethod
     def preprocess_channel(channel: np.ndarray,
-                           settings: Dict[str, Any]) -> np.ndarray:
+                           settings: AnalysisSettings) -> np.ndarray:
         """
         Method to prepare a channel for focus detection
 
@@ -311,7 +312,7 @@ class FocusMapper(AreaMapper):
     # applied, True if the image should be smoothed" never matched what it answered.
 
     @staticmethod
-    def detect_foci_on_acc_map(settings: Dict, acc_map: np.ndarray) -> List[Tuple]:
+    def detect_foci_on_acc_map(settings: AnalysisSettings, acc_map: np.ndarray) -> List[Tuple]:
         """
         Method to detect foci on the given binary map
 

@@ -21,8 +21,9 @@ from PyQt5.QtWidgets import (QDialog, QWidget, QScrollArea, QSizePolicy, QVBoxLa
 
 import gui.Paths as gpaths
 from gui import Util
-from core.database import schema_version, selection
+from core.database import migration, schema_version, selection
 from core.logging_config import get_logger, reset_log_file
+from core.settings_types import RunSettings
 from gui.definitions.icons import Icon
 from gui.settings.Widgets import SettingsSlider, SettingsDial, SettingsSpinner, SettingsDecimalSpinner, \
     SettingsChannelNames, \
@@ -76,7 +77,7 @@ class AnalysisSettingsDialog(QDialog):
         self.settings = settings
         self.initialize_ui()
 
-    def get_data(self) -> Dict[str, Union[List, bool]]:
+    def get_data(self) -> RunSettings:
         """
         Method to get the data from the interface
 
@@ -609,8 +610,8 @@ class SettingsDialog(QDialog):
         will happen to it, and a database that cannot be converted is refused with the reason.
 
         **Inspected read-only first**: a file the user only looks at, or declines to convert, is
-        not touched. **Converted in one transaction** by ``schema_version.upgrade``, so a failure
-        part-way leaves it exactly as it was.
+        not touched. **Converted in one transaction** by ``migration.convert``, so a failure
+        part-way leaves it exactly as it was, and a copy of the old file is kept.
 
         Each user-facing step is its own method -- ``choose_database_file``,
         ``confirm_conversion``, ``show_message`` -- so the flow can be driven without modal windows.
@@ -623,18 +624,10 @@ class SettingsDialog(QDialog):
         if not path:
             return None
         name = os.path.basename(path)
-        try:
-            with closing(sqlite3.connect(f"file:{path.replace(os.sep, '/')}?mode=ro",
-                                         uri=True)) as connection:
-                current = schema_version.detect(connection)
-                steps = schema_version.pending(connection)
-        except schema_version.Unconvertible as exc:
+        _, current, steps, problem = migration.inspect(path)
+        if problem:
             self.show_message(QMessageBox.Warning, "Cannot convert",
-                              f"{name} cannot be converted: {exc}.")
-            return None
-        except sqlite3.Error as exc:
-            self.show_message(QMessageBox.Warning, "Cannot convert",
-                              f"{name} could not be read as a database: {exc}.")
+                              f"{name} cannot be converted: {problem}.")
             return None
         if not steps:
             self.show_message(QMessageBox.Information, "Nothing to convert",
@@ -644,21 +637,22 @@ class SettingsDialog(QDialog):
         if not self.confirm_conversion(path, current, steps):
             return None
         try:
-            with closing(sqlite3.connect(path)) as connection:
-                applied = schema_version.upgrade(connection)
-        except (sqlite3.Error, schema_version.Unconvertible) as exc:
+            done = Util.run_behind_dialog(self, f"Converting {name}...",
+                                          lambda: migration.convert(path))
+        except (sqlite3.Error, schema_version.Unconvertible, OSError) as exc:
             LOGGER.error("Conversion of %s failed and was rolled back: %s", path, exc)
             self.show_message(QMessageBox.Critical, "Conversion failed",
                               f"{name} could not be converted and has been left unchanged:\n{exc}")
             return None
-        LOGGER.info("Converted %s from schema version %s to %s (%d statements)", path, current,
-                    schema_version.SCHEMA_VERSION, len(applied))
+        LOGGER.info("Converted %s from schema version %s to %s (%d statements), copy kept as %s",
+                    path, current, done.after, len(done.statements), done.backup)
         self.show_message(QMessageBox.Information, "Conversion finished",
-                          f"{name} is now at version {schema_version.SCHEMA_VERSION}.")
+                          f"{name} is now at version {done.after}. The file as it was is kept "
+                          f"as {os.path.basename(done.backup or '')}.")
         # A converted file may be new to the data folder, so the list is rebuilt, not just redrawn
         self.fill_database_choices()
         self.show_database_info()
-        return applied
+        return done.statements
 
     def choose_database_file(self) -> Optional[str]:
         """
@@ -691,9 +685,9 @@ class SettingsDialog(QDialog):
         box.setText(f"{os.path.basename(path)} is at version {current}. Converting it brings it "
                     f"to version {schema_version.SCHEMA_VERSION}:\n\n{changes}")
         box.setInformativeText("The conversion runs as a single step: if anything fails, the file "
-                               "is left exactly as it was. It cannot be undone afterwards, so "
-                               "keep a copy if you may need to open this database with an older "
-                               "version of the program.")
+                               "is left exactly as it was. A copy of the file is kept beside "
+                               "it, because an older version of the program cannot open the "
+                               "converted one.")
         box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
         # No is the default, as for every other destructive action in this dialog
         box.setDefaultButton(QMessageBox.No)

@@ -1,9 +1,10 @@
-from typing import Callable, Iterable, Dict
+from typing import Callable, Iterable, Optional
 
 import numpy as np
 
 from core.logging_config import get_logger
 from core.progress import NO_PROGRESS, ProgressReporter
+from core.settings_types import AnalysisSettings
 
 LOGGER = get_logger(__name__)
 
@@ -58,7 +59,7 @@ class AreaMapper:
     # them would have raised AttributeError inside FCNMapper.__init__, which assigns two attributes
     # the list does not name. They were deleted instead.
 
-    def __init__(self, channels: Iterable[np.ndarray] = None, settings: Dict = None):
+    def __init__(self, channels: Optional[Iterable[np.ndarray]] = None, settings: Optional[AnalysisSettings] = None):
         """
         :param channels: The channels this mapper uses
         :param settings: The settings this mapper uses
@@ -85,7 +86,7 @@ class AreaMapper:
         """
         self.channels = channels
 
-    def set_settings(self, settings: Dict) -> None:
+    def set_settings(self, settings: AnalysisSettings) -> None:
         """
         Method to set the settings used by this mapper, and to rebind the reporting callable that
         goes with them

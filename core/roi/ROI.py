@@ -263,7 +263,7 @@ class ROI:
             # get_rle_area_intersection happened to emit
             self.set_area(intersect)
             # Kept as "Merged" rather than renamed with the methods: the value is persisted in the
-            # roi table, so changing it would invalidate stored results.
+            # nuclei and foci tables, so changing it would invalidate stored results.
             self.detection_method = "Merged"
             return True
         else:

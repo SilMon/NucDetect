@@ -1,0 +1,5 @@
+# What working on NucDetect needs on top of requirements.txt
+-r requirements.txt
+pytest>=9.2.0
+pytest-xdist>=3.9.0
+pyright[nodejs]==1.1.414

@@ -1619,8 +1619,10 @@ class ExperimentDialog(QDialog):
             # This dialog's connections must hold no open transaction on either file: the
             # transfer begins an IMMEDIATE transaction on the source and attaches the target
             self._commit_all()
-            report = transfer.transfer_images(experiments.standard(), database, in_standard,
-                                              move=move)
+            report = Util.run_behind_dialog(
+                self, f"Transferring {len(in_standard)} image(s) to {data['name']}...",
+                lambda: transfer.transfer_images(experiments.standard(), database, in_standard,
+                                                 move=move))
             LOGGER.info("Experiment %s: %s", data["name"], report.summary())
         inserter = self._inserter_for(data)
         for key in missing:
@@ -1794,8 +1796,10 @@ class ExperimentDialog(QDialog):
             created.commit_changes()
         finally:
             created.close_connection()
-        report = transfer.transfer_images(experiments.standard(), target, data["keys"],
-                                          experiment=data["name"], move=move)
+        report = Util.run_behind_dialog(
+            self, f"Transferring {len(data['keys'])} image(s) to {data['name']}...",
+            lambda: transfer.transfer_images(experiments.standard(), target, data["keys"],
+                                             experiment=data["name"], move=move))
         # An experiment without images carries nothing through the transfer, so its row is
         # written, and on a migrate removed, here
         if not data["keys"]:
