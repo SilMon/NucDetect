@@ -16,6 +16,7 @@ from core.detector_modules.MapComparator import MapComparator
 from core.logging_config import get_logger
 from core.roi.ROI import ROI
 from core.roi.ROIHandler import ROIHandler
+from core.roi.run_length import encode_pixels
 from core.database.connections import Requester, Inserter
 from gui import Util
 from gui.Util import assert_main_thread, composite_channels
@@ -1417,8 +1418,8 @@ class EditorView(pg.GraphicsView):
         Method to run length encode newly created roi
 
         Rasterise, then scan -- the same (row, first column, pixel count) convention
-        AreaAndROIExtractor.encode_areas produces, so an area written here decodes exactly like one
-        written by the detector. The previous implementation got all three parts of that wrong:
+        the detector writes, because both come from core/roi/run_length.py. The previous
+        implementation got all three parts of that wrong:
 
         * it seeded `rl = 1` before counting, so EVERY stored run was one pixel too long;
         * it appended a row even when the map had claimed all of that row's pixels, emitting
@@ -1448,17 +1449,8 @@ class EditorView(pg.GraphicsView):
         if rr.size == 0:
             return []
         map_[rr, cc] = placeholder
-        # Row-major order, then cut a run wherever the row changes or a column is not the previous
-        # one plus one. skimage's ellipse() yields each pixel once, so no de-duplication is needed
-        order = np.lexsort((cc, rr))
-        rr, cc = rr[order], cc[order]
-        starts = np.empty(rr.size, dtype=bool)
-        starts[0] = True
-        starts[1:] = (rr[1:] != rr[:-1]) | (cc[1:] != cc[:-1] + 1)
-        start_indices = np.flatnonzero(starts)
-        lengths = np.diff(np.append(start_indices, rr.size))
-        return [(int(rr[start]), int(cc[start]), int(length))
-                for start, length in zip(start_indices, lengths)]
+        # skimage's ellipse() yields each pixel once, so no de-duplication is needed
+        return encode_pixels(rr, cc)
 
 
 class ROIDrawer:

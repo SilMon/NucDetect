@@ -7,6 +7,7 @@ from skimage.draw import disk
 
 from core.roi.AreaAnalysis import imprint_area_into_array
 from core.roi.ROI import ROI
+from core.roi.run_length import encode_label_map, encode_pixels
 
 
 def extract_nuclei_from_maps(map_: np.ndarray, channel_name: str) -> List[ROI]:
@@ -72,17 +73,9 @@ def encode_blob(blob: Tuple[int, int, int],
     """
     # Get the pixel coordinates of the ROI
     yy, xx = disk((blob[0], blob[1]), blob[2] * math.sqrt(2), shape=image_shape)
-    yy, xx = list(yy), list(xx)
-    yd = {
-        int(y): [] for y in np.unique(yy)
-    }
-    # Get all associated x coordinates
-    [yd[int(y)].append(int(x)) for y, x in zip(yy, xx)]
-    # Create the rle area
-    area = [(y, min(values), len(values)) for y, values in yd.items()]
     # Create a new ROI
     roi = ROI(channel=channel_name, main=False)
-    roi.set_area(area)
+    roi.set_area(encode_pixels(yy, xx))
     return roi
 
 
@@ -94,35 +87,7 @@ def encode_areas(area_map: np.ndarray) -> Dict[int, List[Tuple[int, int, int]]]:
     :return: Dictionary containing the label for each area as well as the associated area given bei image row
     and run length
     """
-    height, width = area_map.shape
-    # Check if the area_map actually contains areas
-    if np.amax(area_map) == 0:
-        return {}
-    # Define dict for detected areas
-    areas = {
-        x: [] for x in np.unique(area_map)[1:]
-    }
-    # Iterate over map
-    for y in range(height):
-        x = 0
-        while x < width:
-            # Get label at y:x
-            label = area_map[y][x]
-            if label != 0:
-                col = x
-                # run length
-                rl = 0
-                # Iterate over row
-                while area_map[y][x] == label:
-                    rl += 1
-                    x += 1
-                    # Break if x reaches border
-                    if x == width:
-                        break
-                areas[label].append((y, col, rl))
-            else:
-                x += 1
-    return areas
+    return encode_label_map(area_map)
 
 
 def create_nucleus_hash_map(nuclei: Iterable[ROI], shape: Tuple[int, ...]) -> np.ndarray:
