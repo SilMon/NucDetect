@@ -240,7 +240,7 @@
             </size>
            </property>
            <property name="toolTip">
-            <string>Should the currently hovered Coordinates be tracked? Hotkey: 6</string>
+            <string>Should the currently hovered Coordinates be tracked? Hotkey: 4</string>
            </property>
            <property name="text">
             <string>Coords.</string>
@@ -262,7 +262,7 @@
             </size>
            </property>
            <property name="toolTip">
-            <string>Always draw estimated ellipses. Hotkey: 7</string>
+            <string>Always draw estimated ellipses. Hotkey: 5</string>
            </property>
            <property name="text">
             <string>Ellipses</string>
