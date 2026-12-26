@@ -1063,15 +1063,19 @@ class EditorView(pg.GraphicsView):
                 unassociated.extend(roi_hash)
         return unassociated
 
-    def process_changed_items(self, unassociated: List[int], maps: List[np.ndarray]) -> None:
+    def process_changed_items(self, unassociated: List[int], maps: List[np.ndarray]
+                              ) -> Tuple[Dict["ROIItem", int], List["ROIItem"]]:
         """
         Method to process all items that are marked as changed
 
         :param unassociated: List of all unassociated focus hashes
         :param maps: Association hash maps for all channels
-        :return: None
+        :return: The hash each written item is stored under, and the items that could not be written
+                 because other roi of their channel cover them completely
         """
         new_roi = []
+        written: Dict["ROIItem", int] = {}
+        covered: List["ROIItem"] = []
         for item in self.roi_items:
             if item.changed:
                 if item not in self.temp_items:
@@ -1125,15 +1129,16 @@ class EditorView(pg.GraphicsView):
                     self.write_item_to_database(item, roi, rle, self.image, self.roi.ident)
                     # Add ROI to ROIHandler
                     new_roi.append(roi)
+                    written[item] = roihash
                 else:
-                    LOGGER.warning("ROI does not contain any points!")
+                    covered.append(item)
         # add_rois, not rois.extend. Appending to the public list skipped add_roi, which is the
         # only thing that maintains the handler's derived state -- so a nucleus drawn by hand went
         # in without nominating a main channel and without registering its channel in `idents`.
         # That is what made the row 72 crash unrecoverable from inside the editor: the image now had
         # a nucleus, and the save still raised because the handler did not know it did.
         self.roi.add_rois(new_roi)
-
+        return written, covered
 
     def apply_all_changes(self) -> bool:
         """
@@ -1141,6 +1146,8 @@ class EditorView(pg.GraphicsView):
 
         :return: True if the changes were saved, False if the user cancelled the save
         """
+        # What the save changes in memory, so that a cancelled one can put it back
+        before = list(self.roi.rois), list(self.roi.idents), self.roi.main, list(self.roi_items)
         self.delete_items_in_list()
         maps = self.create_association_maps()
         # Create list for items which will be unassociated due to data changes
@@ -1148,7 +1155,7 @@ class EditorView(pg.GraphicsView):
         # Change the rows of fetched foci
         self.inserter.reset_nuclei_foci_associations(self.delete, self.roi.ident)
         # Check for changed items
-        self.process_changed_items(unassociated, maps)
+        written, covered = self.process_changed_items(unassociated, maps)
         # The centers come from the ROI themselves rather than from the maps, so both association
         # paths measure the same point -- calculate_dimensions is what associate_roi reads too
         centers = {}
@@ -1168,6 +1175,7 @@ class EditorView(pg.GraphicsView):
         if self.roi.main in self.active_channels:
             associations = self.create_associations(self.active_channels[self.roi.main], maps,
                                                     unassociated, centers)
+            associations.update(self.associate_by_ellipse(written, associations, centers))
         else:
             LOGGER.warning("Image %s declares no main channel -- foci drawn on it cannot be "
                            "associated with a nucleus", self.roi.ident)
@@ -1182,14 +1190,16 @@ class EditorView(pg.GraphicsView):
         # Deliberately NOT a refusal, a snap-back or a check in end_drag: a user who deletes a
         # nucleus by accident must be able to redraw it while its foci wait unassociated, so the
         # forbidden state has to be reachable DURING editing and only rejected at save.
-        if unassociated and not self.confirm_focus_deletion(len(unassociated)):
-            # Nothing has been committed yet -- every write above is in one open transaction that
-            # commit_and_close at the end of this method would close. Rolling back is therefore a
-            # true cancel and not a half-applied save, which is the failure this editor has had
-            # before: UI row 72 wrote the drawn roi and then raised.
-            self.inserter.rollback_and_close()
-            LOGGER.info("Save cancelled by the user: %d foci lie outside every nucleus",
-                        len(unassociated))
+        #
+        # Only foci that still exist are asked about: `centers` holds every roi of the image as it
+        # is about to be saved. The list also carries the hashes of foci this very save replaced or
+        # deleted, and counting those asked about every focus that was merely moved
+        lost = {x for x in unassociated if x in centers}
+        if ((covered and not self.confirm_covered_deletion(len(covered)))
+                or (lost and not self.confirm_focus_deletion(len(lost)))):
+            self.undo_save(*before)
+            LOGGER.info("Save cancelled by the user: %d foci lie outside every nucleus, %d items "
+                        "are covered by others", len(lost), len(covered))
             return False
         self.delete_roi(unassociated)
         # Create new associations
@@ -1200,6 +1210,29 @@ class EditorView(pg.GraphicsView):
         self.inserter.mark_image_as_modified(self.roi.ident)
         self.inserter.commit_and_close()
         return True
+
+    def undo_save(self, rois: List[ROI], idents: List[str], main: str,
+                  items: List) -> None:
+        """
+        Method to take back a save the user cancelled, so that it can be corrected and repeated
+
+        Every write of a save is in one open transaction, so discarding it is a true cancel and not
+        a half-applied save. The connection stays open: the editor does too, and the next OK writes
+        through it. The handler has to go back as well, or the next save finds the pixels of
+        the cancelled items already taken.
+
+        The items themselves and the list of deleted roi are untouched by a save, so the edits are
+        still there.
+
+        :param rois: The roi of the handler before the save
+        :param idents: The channel names of the handler before the save
+        :param main: The main channel of the handler before the save
+        :param items: The items of the editor before the save
+        :return: None
+        """
+        self.inserter.rollback()
+        self.roi.rois, self.roi.idents, self.roi.main = rois, idents, main
+        self.roi_items = items
 
     def recompute_colocalization(self) -> None:
         """
@@ -1237,17 +1270,45 @@ class EditorView(pg.GraphicsView):
         :param count: The number of foci that would be deleted
         :return: True if the save is to go ahead
         """
+        return self._confirm_loss(
+            f"{count} {'focus lies' if count == 1 else 'foci lie'} outside every nucleus.",
+            f"Saving deletes {'it' if count == 1 else 'them'}, because a focus has to lie inside a "
+            f"nucleus. Cancel to go back and place "
+            f"{'it' if count == 1 else 'them'}, or draw the nucleus "
+            f"{'it belongs' if count == 1 else 'they belong'} to.")
+
+    def confirm_covered_deletion(self, count: int) -> bool:
+        """
+        Method to ask whether items that are completely covered by others may be dropped
+
+        A pixel belongs to one roi per channel, so an item drawn entirely on others has none left
+        and cannot be stored. Separate for the same reason as confirm_focus_deletion.
+
+        :param count: The number of items that would be dropped
+        :return: True if the save is to go ahead
+        """
+        return self._confirm_loss(
+            f"{count} drawn {'item is' if count == 1 else 'items are'} completely covered by "
+            f"others of the same channel.",
+            f"Saving drops {'it' if count == 1 else 'them'}, because every pixel can only belong "
+            f"to one item. Cancel to go back and move {'it' if count == 1 else 'them'}.")
+
+    @staticmethod
+    def _confirm_loss(text: str, explanation: str) -> bool:
+        """
+        Method to ask whether a save may go ahead although it loses something
+
+        :param text: What would be lost
+        :param explanation: Why, and what can be done about it
+        :return: True if the save is to go ahead
+        """
         msg = QMessageBox()
         msg.setWindowIcon(Icon.get_icon("LOGO"))
         msg.setIcon(QMessageBox.Warning)
         msg.setStyleSheet(Util.load_stylesheet("messagebox.css"))
         msg.setWindowTitle("Save changes?")
-        msg.setText(f"{count} {'focus lies' if count == 1 else 'foci lie'} outside every nucleus.")
-        msg.setInformativeText(
-            f"Saving deletes {'it' if count == 1 else 'them'}, because a focus has to lie inside a "
-            f"nucleus. Cancel to go back and place "
-            f"{'it' if count == 1 else 'them'}, or draw the nucleus "
-            f"{'it belongs' if count == 1 else 'they belong'} to.")
+        msg.setText(text)
+        msg.setInformativeText(explanation)
         msg.setStandardButtons(QMessageBox.Save | QMessageBox.Cancel)
         msg.setDefaultButton(QMessageBox.Cancel)
         return msg.exec() == QMessageBox.Save
@@ -1325,6 +1386,37 @@ class EditorView(pg.GraphicsView):
         # self.roi.ident, not just the hash: an identical focus in two images shares a hash, so a
         # hash-only delete took the other image's roi with it
         self.inserter.delete_roi_from_database(roihash, self.roi.ident)
+
+    def associate_by_ellipse(self, written: Dict["ROIItem", int], associations: Dict[int, int],
+                             centers: Dict[int, Tuple[int, int]]) -> Dict[int, int]:
+        """
+        Method to associate foci placed by hand with the nucleus they were drawn into
+
+        A nucleus is shown as its fitted ellipse, while create_associations compares stored areas,
+        and the two differ: in one nucleus at the image border 4.5 % of the positions inside the
+        ellipse were refused. The user can only go by what is drawn, so for a focus placed by hand
+        that overlaps no area the ellipse decides (RW, 2026-12-24). Detected foci keep the strict
+        rule.
+
+        :param written: The items written by this save, with the hash each is stored under
+        :param associations: The associations found by comparing the areas
+        :param centers: The center of every roi, as {hash: (y, x)}
+        :return: The additional associations
+        """
+        # An edited nucleus is stored under a new hash; one that was not written is not in centers
+        nuclei = {written.get(x, x.roi_id): x for x in self.roi_items if isinstance(x, NucleusItem)}
+        additional = {}
+        for item, focus in written.items():
+            if isinstance(item, NucleusItem) or focus in associations:
+                continue
+            position = item.mapToScene(item.rect().center())
+            # No margin: the pen width marker_covers adds for aiming is not part of the nucleus
+            nearest = get_nearest_nucleus(centers[focus],
+                                          {n: centers[n] for n, x in nuclei.items() if n in centers
+                                           and self.marker_covers(x, position, (0.0, 0.0))})
+            if nearest:
+                additional[focus] = nearest
+        return additional
 
     @staticmethod
     def create_associations(main: int, maps: Iterable[np.ndarray], unassociated: List[int],

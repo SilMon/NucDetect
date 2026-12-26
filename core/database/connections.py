@@ -609,18 +609,16 @@ class DatabaseInteractor:
         """
         self.connector.commit_changes()
 
-    def rollback_and_close(self) -> None:
+    def rollback(self) -> None:
         """
-        Method to discard all changes made since the last commit and close the connection
+        Method to discard all changes made since the last commit
 
-        The counterpart of commit_and_close, for a save the user cancels partway through. Every
-        write between them is in one open transaction, so discarding it is a true cancel rather
-        than a half-applied save.
+        For a save the user cancels partway through: every write since the last commit is in one
+        open transaction. The connection stays open, so the save can be repeated.
 
         :return: None
         """
         self.connector.rollback_changes()
-        self.connector.close_connection()
 
     def commit_and_close(self) -> None:
         """
